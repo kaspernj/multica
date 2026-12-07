@@ -4847,6 +4847,9 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 	// only after the transaction commits.
 	var chatAssistantMsg *db.ChatMessage
 	var queuedChat []db.AgentTaskQueue
+	// queued rows this completion overtakes on the same card. Settled inside the
+	// transaction, broadcast after it commits.
+	var superseded []db.AgentTaskQueue
 	if err := s.runInTx(ctx, func(qtx *db.Queries) error {
 		if err := lockChatSessionForTaskWrite(ctx, qtx, taskID); err != nil {
 			return err
@@ -4870,9 +4873,18 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 			return err
 		}
 
+		// A finished run has overtaken this agent's older queued rows on the
+		// same card whenever it already received everything they were going to
+		// deliver. Dropping them here — in the completion transaction, not on a
+		// timer — is what keeps a dead row from holding the next claim slot.
+		superseded, err = s.CancelSupersededQueuedTasks(ctx, qtx, t)
+		if err != nil {
+			return err
+		}
+
 		// Atomic with the status flip: a crash between the two would leave a
 		// finished obligation looking pending forever.
-		queuedChat, err = settleTerminalTaskState(ctx, qtx, t)
+		queuedChat, err = settleTerminalTaskState(ctx, qtx, append([]db.AgentTaskQueue{t}, superseded...)...)
 		if err != nil {
 			return err
 		}
@@ -4959,6 +4971,24 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 
 	s.publishQoderIssueChange(ctx, change)
 	s.publishRequeuedChatTasks(ctx, queuedChat)
+	if len(superseded) > 0 {
+		// Same card as the completed run, so one workspace lookup covers every
+		// cancelled row. Broadcast only after commit: the rows are only gone
+		// once the completion that removed them is durable.
+		workspaceID := s.ResolveTaskWorkspaceID(ctx, task)
+		for _, t := range superseded {
+			slog.Info("stale queued task cancelled: superseded by a newer run",
+				"task_id", util.UUIDToString(t.ID),
+				"issue_id", util.UUIDToString(t.IssueID),
+				"agent_id", util.UUIDToString(t.AgentID),
+				"newer_task_id", util.UUIDToString(task.ID),
+			)
+			s.captureTaskCancelled(ctx, t)
+			s.ReconcileAgentStatus(ctx, t.AgentID)
+			s.publishTaskEvent(protocol.EventTaskCancelled, workspaceID, t)
+		}
+		s.notifyTasksFinished(superseded)
+	}
 	slog.Info("task completed", "task_id", util.UUIDToString(task.ID), "issue_id", util.UUIDToString(task.IssueID))
 	s.captureTaskCompleted(ctx, task)
 

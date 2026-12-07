@@ -761,6 +761,79 @@ SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
 WHERE chat_session_id = $1 AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred')
 RETURNING *;
 
+-- name: CancelUnstartedTasksForTerminalIssue :many
+-- Cancels the tasks on an issue that have not begun executing once the issue
+-- reaches a terminal lifecycle status (done/closed). It runs in the SAME
+-- transaction as the status write, from StopClosedIssueWakeups, so a card can
+-- never commit as closed while still holding queued work.
+--
+-- This is the sibling of CancelUnstartedIssueWakeupTasks on that same
+-- transition; that one only reaches wakeup-backed rows, so a plain
+-- comment/assignment run on a closed card stayed 'queued' indefinitely. Claims
+-- order priority then FIFO, so such a row is the NEXT thing its agent burns a
+-- max_concurrent_tasks slot on — work that no longer represents an obligation.
+--
+-- status IN ('queued','deferred') plus started_at IS NULL is the whole fence:
+-- dispatched / running / waiting_local_directory rows are never touched.
+-- MUL-4465 removed the status-driven "stop all runs" coupling, and closing a
+-- card is still not permission to interrupt a pass an agent is executing.
+UPDATE agent_task_queue
+SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
+    error = 'Issue done or cancelled; unstarted run dropped',
+    failure_reason = 'issue_closed',
+    cancelled_by_type = 'system', cancelled_by_id = NULL, cancelled_by_name = NULL,
+    context = COALESCE(context, '{}'::jsonb) || jsonb_build_object(
+        'stale_queued_cancel', jsonb_build_object(
+            'reason', 'issue_closed',
+            'issue_status', sqlc.arg('issue_status')::text))
+WHERE issue_id = sqlc.arg('issue_id')
+  AND status IN ('queued', 'deferred')
+  AND started_at IS NULL
+RETURNING *;
+
+-- name: CancelQueuedTasksSupersededByRun :many
+-- Cancels an agent's queued tasks on an issue that a run of its own had already
+-- overtaken: the row was created before @newer_task_created_at, and that newer
+-- run has now completed.
+--
+-- ClaimAgentTask serializes on (issue, agent) and orders priority then FIFO, so
+-- a queued row can only be left behind by a NEWER sibling when it is no longer
+-- claimable at all — a runtime rebind left it on another runtime, or its wakeup
+-- rule moved to a revision the row does not carry. Leaving it queued means the
+-- agent later burns a max_concurrent_tasks slot re-running a card it already
+-- reported on, ahead of the live work waiting behind it.
+--
+-- The coverage fence is what makes this cancel non-lossy. A queued row is the
+-- promise that its planned inputs (@newer_task's receipt does not already hold
+-- them) will reach an agent. Its trigger and coalesced comment ids predate the
+-- superseding run, so that run's delivered_comment_ids — the durable receipt of
+-- what its claim actually embedded — is exactly the set the row can safely give
+-- up on. A row carrying any input the finished run did not receive still owes
+-- that instruction, and keeps its queue slot; dropping it would silently lose a
+-- member's comment, which is the failure MUL-4465 was about.
+--
+-- Scoped to one (issue, agent) pair on purpose: another agent's queued task on
+-- the same card is that agent's live work. Callers run this on COMPLETION only
+-- — a failed run keeps its agent's queue for the retry path.
+UPDATE agent_task_queue
+SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
+    error = 'Superseded by a newer run on the same issue',
+    failure_reason = 'superseded_by_newer_run',
+    cancelled_by_type = 'system', cancelled_by_id = NULL, cancelled_by_name = NULL,
+    context = COALESCE(context, '{}'::jsonb) || jsonb_build_object(
+        'stale_queued_cancel', jsonb_build_object(
+            'reason', 'superseded_by_newer_run',
+            'superseded_by_task_id', sqlc.arg('newer_task_id')::uuid::text))
+WHERE issue_id = sqlc.arg('issue_id')
+  AND agent_id = sqlc.arg('agent_id')
+  AND id <> sqlc.arg('newer_task_id')
+  AND status = 'queued'
+  AND started_at IS NULL
+  AND created_at < sqlc.arg('newer_task_created_at')
+  AND (trigger_comment_id IS NULL OR trigger_comment_id = ANY(sqlc.arg('delivered_comment_ids')::uuid[]))
+  AND coalesced_comment_ids <@ sqlc.arg('delivered_comment_ids')::uuid[]
+RETURNING *;
+
 -- name: GetAgentTask :one
 SELECT * FROM agent_task_queue
 WHERE id = $1;

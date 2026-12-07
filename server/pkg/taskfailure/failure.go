@@ -23,9 +23,9 @@
 //     attributable to the platform/scheduler/runtime layer rather than
 //     anything the agent process did:
 //
-//     queued_expired, runtime_offline, runtime_reconnect_timeout,
-//     runtime_recovery, timeout, iteration_limit, agent_blocked,
-//     api_invalid_request, skill_bundle_unavailable,
+//     queued_expired, issue_closed, superseded_by_newer_run, runtime_offline,
+//     runtime_reconnect_timeout, runtime_recovery, timeout, iteration_limit,
+//     agent_blocked, api_invalid_request, skill_bundle_unavailable,
 //     runtime_cli_timeout, environment_prepare_failed,
 //     invalid_task_identity, runtime_access_denied
 //
@@ -68,6 +68,18 @@ const (
 	// being claimed (typically autopilot backlog while the assignee's
 	// runtime is offline). Written by ExpireStaleQueuedTasks.
 	ReasonQueuedExpired Reason = "queued_expired"
+
+	// ReasonIssueClosed: an unstarted task was cancelled by the same
+	// transaction that moved its issue into a terminal lifecycle status,
+	// so the row records why it stopped instead of surfacing as an
+	// unexplained "cancelled". Written by
+	// CancelUnstartedTasksForTerminalIssue.
+	ReasonIssueClosed Reason = "issue_closed"
+
+	// ReasonSupersededByNewerRun: a queued task was cancelled because a
+	// newer run for the same (issue, agent) had already overtaken it and
+	// completed. Written by CancelQueuedTasksSupersededByRun.
+	ReasonSupersededByNewerRun Reason = "superseded_by_newer_run"
 
 	// ReasonRuntimeOffline: the runtime owning a dispatched/running
 	// task went offline. Written by FailTasksForOfflineRuntimes.
@@ -277,7 +289,7 @@ const (
 	ReasonAgentUnknown Reason = "agent_error.unknown"
 )
 
-// allReasons is the canonical ordered list of the 27 reasons. Order is
+// allReasons is the canonical ordered list of the 32 reasons. Order is
 // stable so callers (e.g. Prometheus collectors that pre-warm series via
 // AllReasons) can build deterministic label sets across restarts.
 //
@@ -289,6 +301,8 @@ const (
 var allReasons = []Reason{
 	// Platform / scheduler side.
 	ReasonQueuedExpired,
+	ReasonIssueClosed,
+	ReasonSupersededByNewerRun,
 	ReasonRuntimeOffline,
 	ReasonRuntimeAccessRevoked,
 	ReasonRuntimeReconnectTimeout,
