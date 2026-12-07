@@ -1417,6 +1417,145 @@ func (q *Queries) CancelQueuedAgentTasksForSession(ctx context.Context, chatSess
 	return items, nil
 }
 
+const cancelQueuedTasksSupersededByRun = `-- name: CancelQueuedTasksSupersededByRun :many
+UPDATE agent_task_queue
+SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
+    error = 'Superseded by a newer run on the same issue',
+    failure_reason = 'superseded_by_newer_run',
+    cancelled_by_type = 'system', cancelled_by_id = NULL, cancelled_by_name = NULL,
+    context = COALESCE(context, '{}'::jsonb) || jsonb_build_object(
+        'stale_queued_cancel', jsonb_build_object(
+            'reason', 'superseded_by_newer_run',
+            'superseded_by_task_id', $1::uuid::text))
+WHERE issue_id = $2
+  AND agent_id = $3
+  AND id <> $1
+  AND status = 'queued'
+  AND started_at IS NULL
+  AND created_at < $4
+  AND (trigger_comment_id IS NULL OR trigger_comment_id = ANY($5::uuid[]))
+  AND coalesced_comment_ids <@ $5::uuid[]
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step
+`
+
+type CancelQueuedTasksSupersededByRunParams struct {
+	NewerTaskID         pgtype.UUID        `json:"newer_task_id"`
+	IssueID             pgtype.UUID        `json:"issue_id"`
+	AgentID             pgtype.UUID        `json:"agent_id"`
+	NewerTaskCreatedAt  pgtype.Timestamptz `json:"newer_task_created_at"`
+	DeliveredCommentIds []pgtype.UUID      `json:"delivered_comment_ids"`
+}
+
+// Cancels an agent's queued tasks on an issue that a run of its own had already
+// overtaken: the row was created before @newer_task_created_at, and that newer
+// run has now completed.
+//
+// ClaimAgentTask serializes on (issue, agent) and orders priority then FIFO, so
+// a queued row can only be left behind by a NEWER sibling when it is no longer
+// claimable at all — a runtime rebind left it on another runtime, or its wakeup
+// rule moved to a revision the row does not carry. Leaving it queued means the
+// agent later burns a max_concurrent_tasks slot re-running a card it already
+// reported on, ahead of the live work waiting behind it.
+//
+// The coverage fence is what makes this cancel non-lossy. A queued row is the
+// promise that its planned inputs (@newer_task's receipt does not already hold
+// them) will reach an agent. Its trigger and coalesced comment ids predate the
+// superseding run, so that run's delivered_comment_ids — the durable receipt of
+// what its claim actually embedded — is exactly the set the row can safely give
+// up on. A row carrying any input the finished run did not receive still owes
+// that instruction, and keeps its queue slot; dropping it would silently lose a
+// member's comment, which is the failure MUL-4465 was about.
+//
+// Scoped to one (issue, agent) pair on purpose: another agent's queued task on
+// the same card is that agent's live work. Callers run this on COMPLETION only
+// — a failed run keeps its agent's queue for the retry path.
+func (q *Queries) CancelQueuedTasksSupersededByRun(ctx context.Context, arg CancelQueuedTasksSupersededByRunParams) ([]AgentTaskQueue, error) {
+	rows, err := q.db.Query(ctx, cancelQueuedTasksSupersededByRun,
+		arg.NewerTaskID,
+		arg.IssueID,
+		arg.AgentID,
+		arg.NewerTaskCreatedAt,
+		arg.DeliveredCommentIds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AgentTaskQueue{}
+	for rows.Next() {
+		var i AgentTaskQueue
+		if err := rows.Scan(
+			&i.ID,
+			&i.AgentID,
+			&i.IssueID,
+			&i.Status,
+			&i.Priority,
+			&i.DispatchedAt,
+			&i.StartedAt,
+			&i.CompletedAt,
+			&i.Result,
+			&i.Error,
+			&i.CreatedAt,
+			&i.Context,
+			&i.RuntimeID,
+			&i.SessionID,
+			&i.WorkDir,
+			&i.TriggerCommentID,
+			&i.ChatSessionID,
+			&i.AutopilotRunID,
+			&i.Attempt,
+			&i.MaxAttempts,
+			&i.ParentTaskID,
+			&i.FailureReason,
+			&i.TriggerSummary,
+			&i.ForceFreshSession,
+			&i.IsLeaderTask,
+			&i.WaitReason,
+			&i.InitiatorUserID,
+			&i.HandoffNote,
+			&i.PrepareLeaseExpiresAt,
+			&i.SquadID,
+			&i.RuntimeMcpOverlay,
+			&i.EscalationForTaskID,
+			&i.FireAt,
+			&i.OriginatorUserID,
+			&i.RuntimeConnectedApps,
+			&i.CoalescedCommentIds,
+			&i.DeliveredCommentIds,
+			&i.ChatInputTaskID,
+			&i.ChatFinalizeDeferredAt,
+			&i.OriginatorSource,
+			&i.DelegatedFromTaskID,
+			&i.RetryOfTaskID,
+			&i.RerunOfTaskID,
+			&i.RuleVersionID,
+			&i.TriggerEvidenceKind,
+			&i.TriggerEvidenceRefID,
+			&i.AccountableUserID,
+			&i.SessionRolloutMissing,
+			&i.RetiredSessionID,
+			&i.QuickActionsDisabled,
+			&i.RegenerateQuickActionsFor,
+			&i.BranchName,
+			&i.DurableWorkDir,
+			&i.ChannelContextRevision,
+			&i.CommentThreadID,
+			&i.CancelledByType,
+			&i.CancelledByID,
+			&i.CancelledByName,
+			&i.IssueSnapshot,
+			&i.WorkflowStep,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const cancelSupersededDeferredRetriesForRuntimes = `-- name: CancelSupersededDeferredRetriesForRuntimes :many
 UPDATE agent_task_queue r
 SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
@@ -1461,6 +1600,123 @@ RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, c
 // otherwise no longer look blocked.
 func (q *Queries) CancelSupersededDeferredRetriesForRuntimes(ctx context.Context, runtimeIds []pgtype.UUID) ([]AgentTaskQueue, error) {
 	rows, err := q.db.Query(ctx, cancelSupersededDeferredRetriesForRuntimes, runtimeIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AgentTaskQueue{}
+	for rows.Next() {
+		var i AgentTaskQueue
+		if err := rows.Scan(
+			&i.ID,
+			&i.AgentID,
+			&i.IssueID,
+			&i.Status,
+			&i.Priority,
+			&i.DispatchedAt,
+			&i.StartedAt,
+			&i.CompletedAt,
+			&i.Result,
+			&i.Error,
+			&i.CreatedAt,
+			&i.Context,
+			&i.RuntimeID,
+			&i.SessionID,
+			&i.WorkDir,
+			&i.TriggerCommentID,
+			&i.ChatSessionID,
+			&i.AutopilotRunID,
+			&i.Attempt,
+			&i.MaxAttempts,
+			&i.ParentTaskID,
+			&i.FailureReason,
+			&i.TriggerSummary,
+			&i.ForceFreshSession,
+			&i.IsLeaderTask,
+			&i.WaitReason,
+			&i.InitiatorUserID,
+			&i.HandoffNote,
+			&i.PrepareLeaseExpiresAt,
+			&i.SquadID,
+			&i.RuntimeMcpOverlay,
+			&i.EscalationForTaskID,
+			&i.FireAt,
+			&i.OriginatorUserID,
+			&i.RuntimeConnectedApps,
+			&i.CoalescedCommentIds,
+			&i.DeliveredCommentIds,
+			&i.ChatInputTaskID,
+			&i.ChatFinalizeDeferredAt,
+			&i.OriginatorSource,
+			&i.DelegatedFromTaskID,
+			&i.RetryOfTaskID,
+			&i.RerunOfTaskID,
+			&i.RuleVersionID,
+			&i.TriggerEvidenceKind,
+			&i.TriggerEvidenceRefID,
+			&i.AccountableUserID,
+			&i.SessionRolloutMissing,
+			&i.RetiredSessionID,
+			&i.QuickActionsDisabled,
+			&i.RegenerateQuickActionsFor,
+			&i.BranchName,
+			&i.DurableWorkDir,
+			&i.ChannelContextRevision,
+			&i.CommentThreadID,
+			&i.CancelledByType,
+			&i.CancelledByID,
+			&i.CancelledByName,
+			&i.IssueSnapshot,
+			&i.WorkflowStep,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const cancelUnstartedTasksForTerminalIssue = `-- name: CancelUnstartedTasksForTerminalIssue :many
+UPDATE agent_task_queue
+SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
+    error = 'Issue done or cancelled; unstarted run dropped',
+    failure_reason = 'issue_closed',
+    cancelled_by_type = 'system', cancelled_by_id = NULL, cancelled_by_name = NULL,
+    context = COALESCE(context, '{}'::jsonb) || jsonb_build_object(
+        'stale_queued_cancel', jsonb_build_object(
+            'reason', 'issue_closed',
+            'issue_status', $1::text))
+WHERE issue_id = $2
+  AND status IN ('queued', 'deferred')
+  AND started_at IS NULL
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step
+`
+
+type CancelUnstartedTasksForTerminalIssueParams struct {
+	IssueStatus string      `json:"issue_status"`
+	IssueID     pgtype.UUID `json:"issue_id"`
+}
+
+// Cancels the tasks on an issue that have not begun executing once the issue
+// reaches a terminal lifecycle status (done/closed). It runs in the SAME
+// transaction as the status write, from StopClosedIssueWakeups, so a card can
+// never commit as closed while still holding queued work.
+//
+// This is the sibling of CancelUnstartedIssueWakeupTasks on that same
+// transition; that one only reaches wakeup-backed rows, so a plain
+// comment/assignment run on a closed card stayed 'queued' indefinitely. Claims
+// order priority then FIFO, so such a row is the NEXT thing its agent burns a
+// max_concurrent_tasks slot on — work that no longer represents an obligation.
+//
+// status IN ('queued','deferred') plus started_at IS NULL is the whole fence:
+// dispatched / running / waiting_local_directory rows are never touched.
+// MUL-4465 removed the status-driven "stop all runs" coupling, and closing a
+// card is still not permission to interrupt a pass an agent is executing.
+func (q *Queries) CancelUnstartedTasksForTerminalIssue(ctx context.Context, arg CancelUnstartedTasksForTerminalIssueParams) ([]AgentTaskQueue, error) {
+	rows, err := q.db.Query(ctx, cancelUnstartedTasksForTerminalIssue, arg.IssueStatus, arg.IssueID)
 	if err != nil {
 		return nil, err
 	}

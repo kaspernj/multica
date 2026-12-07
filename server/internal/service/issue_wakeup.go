@@ -248,11 +248,14 @@ func wakeupIssueActive(ctx context.Context, q *db.Queries, i db.Issue) (bool, er
 }
 
 // StopClosedIssueWakeups applies the close rule after a status write: once an
-// issue is done or closed, every wakeup on it is disabled and wakeup runs that
-// have not started are cancelled. Running work keeps its ordinary Stop
-// control. Call it in the transaction that wrote the status, after that write
-// locked the issue row, so the close and this cleanup commit together. The
-// returned runs are for the caller's post-commit broadcast.
+// issue is done or closed, every wakeup on it is disabled, and every run that
+// has not started is cancelled — wakeup-backed rows first with their rule's
+// reason, then the plain comment/assignment rows, which would otherwise sit in
+// the agent's queue forever and be the next thing to take a concurrency slot on
+// a card nobody owes work to. Running work keeps its ordinary Stop control.
+// Call it in the transaction that wrote the status, after that write locked the
+// issue row, so the close and this cleanup commit together. The returned runs
+// are for the caller's post-commit broadcast.
 func StopClosedIssueWakeups(ctx context.Context, q *db.Queries, issue db.Issue) ([]db.AgentTaskQueue, error) {
 	active, err := wakeupIssueActive(ctx, q, issue)
 	if err != nil || active {
@@ -261,7 +264,24 @@ func StopClosedIssueWakeups(ctx context.Context, q *db.Queries, issue db.Issue) 
 	if err = q.DisableIssueWakeups(ctx, issue.ID); err != nil {
 		return nil, err
 	}
-	return q.CancelUnstartedIssueWakeupTasks(ctx, issue.ID)
+	cancelled, err := q.CancelUnstartedIssueWakeupTasks(ctx, issue.ID)
+	if err != nil {
+		return nil, err
+	}
+	// Runs after the wakeup sweep, so each row is returned once, under the
+	// reason that actually applies to it.
+	unstarted, err := cancelUnstartedTasksForTerminalIssue(ctx, q, issue)
+	if err != nil {
+		return nil, err
+	}
+	stopped := append(cancelled, unstarted...)
+	// The settle has to share the cancel's transaction: a row that commits
+	// terminal without settling leaves its supplements and delegated-failure
+	// receipts stranded, and nothing downstream ever repairs them.
+	if err := SettleTerminalTaskState(ctx, q, stopped...); err != nil {
+		return nil, err
+	}
+	return stopped, nil
 }
 
 func (s *IssueWakeupService) Create(ctx context.Context, issueID, member, source pgtype.UUID, in WakeupInput) (db.IssueWakeup, error) {
