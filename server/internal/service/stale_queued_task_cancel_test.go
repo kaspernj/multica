@@ -52,22 +52,26 @@ func newStaleRunFixture(t *testing.T) staleRunFixture {
 }
 
 // seedStaleRun inserts one task on the fixture's card. age pushes created_at
-// into the past so a later run can be the "newer" one; thread and trigger are
-// optional (empty string means NULL). A row whose status means it has begun
-// gets a started_at, which is what the unstarted fence looks at.
-func (f staleRunFixture) seedStaleRun(t *testing.T, status string, age time.Duration, threadID, triggerID string) pgtype.UUID {
+// into the past so a later run can be the "newer" one, and triggerID is the
+// comment the row owes an answer to (empty means none). comment_thread_id is
+// not passed: set_agent_task_comment_thread derives it from the trigger, and
+// idx_one_pending_task_per_issue_agent_thread therefore allows one pending row
+// per trigger thread — which is exactly why a busy card legitimately holds
+// several queued rows. A row whose status means it has begun gets a started_at,
+// which is what the unstarted fence looks at.
+func (f staleRunFixture) seedStaleRun(t *testing.T, status string, age time.Duration, triggerID string) pgtype.UUID {
 	t.Helper()
 	begun := status == "running" || status == "dispatched" || status == "waiting_local_directory"
 	var id pgtype.UUID
 	if err := f.pool.QueryRow(context.Background(), `
 		INSERT INTO agent_task_queue (
 			agent_id, runtime_id, issue_id, status, priority, created_at,
-			comment_thread_id, trigger_comment_id, started_at)
+			trigger_comment_id, started_at)
 		VALUES ($1, $2, $3, $4, 0, now() - $5::interval,
-		        NULLIF($6, '')::uuid, NULLIF($7, '')::uuid,
-		        CASE WHEN $8 THEN now() - $5::interval END)
+		        NULLIF($6, '')::uuid,
+		        CASE WHEN $7 THEN now() - $5::interval END)
 		RETURNING id`,
-		f.agentID, f.runtimeID, f.issueID, status, age.String(), threadID, triggerID, begun).Scan(&id); err != nil {
+		f.agentID, f.runtimeID, f.issueID, status, age.String(), triggerID, begun).Scan(&id); err != nil {
 		t.Fatalf("seed %s run: %v", status, err)
 	}
 	t.Cleanup(func() { f.pool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, id) })
@@ -160,12 +164,14 @@ func TestTerminalIssueStatusCancelsQueuedRunsInItsOwnTransaction(t *testing.T) {
 			f := newStaleRunFixture(t)
 			ctx := context.Background()
 
-			plain := f.seedStaleRun(t, "queued", 3*time.Hour, "", "")
-			commented := f.seedStaleRun(t, "queued", 2*time.Hour,
-				util.UUIDToString(f.seedComment(t, "answer me")), "")
-			deferred := f.seedStaleRun(t, "deferred", 1*time.Hour, "", "")
-			running := f.seedStaleRun(t, "running", 30*time.Minute, "", "")
-			dispatched := f.seedStaleRun(t, "dispatched", 30*time.Minute, "00000000-0000-0000-0000-0000000000a1", "")
+			// One row per shape the close has to reach: a promise with no comment
+			// input at all, a comment thread still owed an answer, a scheduled
+			// escalation, and two runs that already began.
+			plain := f.seedStaleRun(t, "queued", 3*time.Hour, "")
+			commented := f.seedStaleRun(t, "queued", 2*time.Hour, util.UUIDToString(f.seedComment(t, "answer me")))
+			deferred := f.seedStaleRun(t, "deferred", 1*time.Hour, "")
+			running := f.seedStaleRun(t, "running", 30*time.Minute, "")
+			dispatched := f.seedStaleRun(t, "dispatched", 30*time.Minute, util.UUIDToString(f.seedComment(t, "already handed to a daemon")))
 
 			tx, err := f.pool.Begin(ctx)
 			if err != nil {
@@ -236,7 +242,7 @@ func TestTerminalIssueStatusCancelsQueuedRunsInItsOwnTransaction(t *testing.T) {
 func TestTerminalStatusRollbackLeavesQueuedRunsIntact(t *testing.T) {
 	f := newStaleRunFixture(t)
 	ctx := context.Background()
-	queued := f.seedStaleRun(t, "queued", 2*time.Hour, "", "")
+	queued := f.seedStaleRun(t, "queued", 2*time.Hour, "")
 
 	tx, err := f.pool.Begin(ctx)
 	if err != nil {
@@ -277,12 +283,12 @@ func TestCompletionCancelsOnlyRunsTheNewerPassAlreadyCovers(t *testing.T) {
 	delivered := f.seedComment(t, "a thread the finished run answered")
 
 	// The completing run has to be the newest row, so the queued ones age back.
-	plain := f.seedStaleRun(t, "queued", 3*time.Hour, "", "")
-	covered := f.seedStaleRun(t, "queued", 2*time.Hour, util.UUIDToString(delivered), util.UUIDToString(delivered))
-	owed := f.seedStaleRun(t, "queued", 2*time.Hour, util.UUIDToString(undelivered), util.UUIDToString(undelivered))
-	dispatched := f.seedStaleRun(t, "dispatched", 2*time.Hour, "00000000-0000-0000-0000-0000000000b2", "")
-	deferred := f.seedStaleRun(t, "deferred", 2*time.Hour, "", "")
-	runner := f.seedStaleRun(t, "running", 1*time.Hour, "", "")
+	plain := f.seedStaleRun(t, "queued", 3*time.Hour, "")
+	covered := f.seedStaleRun(t, "queued", 2*time.Hour, util.UUIDToString(delivered))
+	owed := f.seedStaleRun(t, "queued", 2*time.Hour, util.UUIDToString(undelivered))
+	dispatched := f.seedStaleRun(t, "dispatched", 2*time.Hour, util.UUIDToString(f.seedComment(t, "handed to a daemon, never started")))
+	deferred := f.seedStaleRun(t, "deferred", 2*time.Hour, "")
+	runner := f.seedStaleRun(t, "running", 1*time.Hour, "")
 
 	if _, err := f.pool.Exec(ctx, `
 		UPDATE agent_task_queue SET delivered_comment_ids = ARRAY[$2::uuid] WHERE id = $1`,
@@ -341,7 +347,7 @@ func TestOpenCardKeepsEveryQueuedRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load issue: %v", err)
 	}
-	queued := f.seedStaleRun(t, "queued", 3*time.Hour, "", "")
+	queued := f.seedStaleRun(t, "queued", 3*time.Hour, "")
 	stopped, err := StopClosedIssueWakeups(ctx, db.New(f.pool), issue)
 	if err != nil {
 		t.Fatalf("StopClosedIssueWakeups: %v", err)
