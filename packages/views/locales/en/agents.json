@@ -1021,6 +1021,8 @@
     "cancelled_by_system": "Cancelled by the system",
     "cancelled_by_actor": "Cancelled by {{name}}",
     "reasons": {
+      "cleanup_unconfirmed": "Process cleanup is unconfirmed. Check background processes before manually rerunning the task.",
+      "cleanup_blocked": "This task was blocked because process cleanup from a previous run is unconfirmed. Check background processes before manually rerunning the task.",
       "queued_expired": "Expired in queue",
       "runtime_offline": "Daemon offline",
       "runtime_reconnect_timeout": "Daemon did not reconnect in time",

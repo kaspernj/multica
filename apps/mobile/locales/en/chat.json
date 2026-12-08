@@ -108,6 +108,8 @@
   "picker.title": "Choose an agent",
   "no_response": "The agent finished this turn without a text reply.",
   "failure_reason": {
+    "cleanup_unconfirmed": "Process cleanup is unconfirmed. Check background processes before manually rerunning the task.",
+    "cleanup_blocked": "This task was blocked because process cleanup from a previous run is unconfirmed. Check background processes before manually rerunning the task.",
     "default": "Run failed",
     "queued_expired": "Expired in queue",
     "runtime_offline": "Daemon offline",

@@ -2,8 +2,11 @@
 import { describe, expect, it } from "vitest";
 
 import chatEn from "../locales/en/chat.json";
-import chatZh from "../locales/zh-Hans/chat.json";
+import chatZhHans from "../locales/zh-Hans/chat.json";
+import chatZhHant from "../locales/zh-Hant/chat.json";
 import { failureReasonKey, REASONS } from "./failure-reason-label";
+import { i18n } from "./i18n/singleton";
+import { getRunDiagnostics } from "./run-transcript";
 import { runFailureBadgeLabel } from "./run-failure-badge";
 
 describe("failureReasonKey", () => {
@@ -26,6 +29,21 @@ describe("failureReasonKey", () => {
     expect(runFailureBadgeLabel("runtime_access_revoked")).toBe("Access revoked");
   });
 
+  it.each(["cleanup_unconfirmed", "cleanup_blocked"] as const)(
+    "resolves %s for chat and run diagnostics in every locale",
+    (reason) => {
+      const key = failureReasonKey(reason);
+      expect(getRunDiagnostics({ status: "failed", failure_reason: reason }))
+        .toEqual({ reasonKey: key, error: null });
+
+      const bundles = { en: chatEn, "zh-Hans": chatZhHans, "zh-Hant": chatZhHant };
+      for (const [locale, bundle] of Object.entries(bundles)) {
+        const t = i18n.getFixedT(locale, "chat");
+        expect(t(key)).toBe(bundle.failure_reason[reason]);
+      }
+    },
+  );
+
   it("falls back to a user-friendly unknown reason", () => {
     expect(failureReasonKey("not_known_yet")).toBe(
       "failure_reason.default",
@@ -43,9 +61,8 @@ describe("failureReasonKey", () => {
         Object.keys(bundle.failure_reason).map((key) => `failure_reason.${key}`),
       );
     const enKeys = localeKeys(chatEn);
-    const zhKeys = localeKeys(chatZh);
-
-    expect(zhKeys).toEqual(enKeys);
+    expect(localeKeys(chatZhHans)).toEqual(enKeys);
+    expect(localeKeys(chatZhHant)).toEqual(enKeys);
 
     const setKeys = new Set([...REASONS].map((reason) => failureReasonKey(reason)));
     const expected = new Set(

@@ -108,6 +108,8 @@
   "picker.title": "選擇 AI 代理",
   "no_response": "本輪已結束，AI 代理沒有返回文字回覆。",
   "failure_reason": {
+    "cleanup_unconfirmed": "尚未確認程序是否已清理。請先檢查背景程序，再手動重新執行任務。",
+    "cleanup_blocked": "由於尚未確認先前執行的程序是否已清理，工作已遭封鎖。請先檢查背景程序，再手動重新執行任務。",
     "default": "執行失敗",
     "queued_expired": "排隊已過期",
     "runtime_offline": "守護程序離線",
