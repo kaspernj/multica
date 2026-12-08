@@ -517,30 +517,115 @@ func TestCommentTriggerOnAssignNoStatusGate(t *testing.T) {
 	}
 }
 
-// TestCommentTriggerOnMentionNoStatusGate verifies that @mentioning an agent
-// on a done issue still triggers the agent (no status gate on on_mention).
-func TestCommentTriggerOnMentionNoStatusGate(t *testing.T) {
+func TestCommentTriggerTerminalIssueDoesNotQueue(t *testing.T) {
 	agentID := getAgentID(t)
+	for _, status := range []string{"done", "cancelled"} {
+		t.Run(status, func(t *testing.T) {
+			issueID := createIssue(t, "Terminal comment trigger")
+			t.Cleanup(func() {
+				clearTasks(t, issueID)
+				authRequest(t, "DELETE", "/api/issues/"+issueID, nil).Body.Close()
+			})
+			resp := authRequest(t, "PUT", "/api/issues/"+issueID, map[string]any{"status": status})
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Fatalf("set status %s: HTTP %d", status, resp.StatusCode)
+			}
+			postComment(t, issueID, fmt.Sprintf("[@Agent](mention://agent/%s) follow up", agentID), nil)
+			var n int
+			if err := testPool.QueryRow(t.Context(), "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1", issueID).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n != 0 {
+				t.Fatalf("terminal issue created %d tasks", n)
+			}
+		})
+	}
+}
 
-	// Create a done issue (not assigned to agent).
-	issueID := createIssue(t, "On-mention done issue test")
-	resp := authRequest(t, "PUT", "/api/issues/"+issueID, map[string]any{
-		"status": "done",
-	})
-	resp.Body.Close()
-
+func TestConcurrentCommentTriggersShareQueuedLeg(t *testing.T) {
+	agentID := getAgentID(t)
+	issueID := createIssue(t, "Concurrent comment triggers")
 	t.Cleanup(func() {
 		clearTasks(t, issueID)
-		resp := authRequest(t, "DELETE", "/api/issues/"+issueID, nil)
-		resp.Body.Close()
+		authRequest(t, "DELETE", "/api/issues/"+issueID, nil).Body.Close()
 	})
 
-	// @mention the agent on a done issue — should still trigger.
-	content := fmt.Sprintf("[@Agent](mention://agent/%s) found a problem here", agentID)
-	postComment(t, issueID, content, nil)
+	start := make(chan struct{})
+	type response struct {
+		id  string
+		err error
+	}
+	results := make(chan response, 2)
+	for _, instruction := range []string{"First result", "Second result"} {
+		payload, err := json.Marshal(map[string]string{
+			"type":    "comment",
+			"content": fmt.Sprintf("[@Agent](mention://agent/%s) %s", agentID, instruction),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, testServer.URL+"/api/issues/"+issueID+"/comments", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req.Header.Set("X-Workspace-ID", testWorkspaceID)
+		go func() {
+			<-start
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				results <- response{err: err}
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusCreated {
+				results <- response{err: fmt.Errorf("post comment: HTTP %d", resp.StatusCode)}
+				return
+			}
+			var comment struct{ ID string }
+			err = json.NewDecoder(resp.Body).Decode(&comment)
+			results <- response{id: comment.ID, err: err}
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first.err != nil || second.err != nil {
+		t.Fatalf("comment writes: %v, %v", first.err, second.err)
+	}
+	if n := countPendingTasksForAgent(t, issueID, agentID); n != 1 {
+		t.Fatalf("pending tasks = %d, want 1", n)
+	}
+	ids := append(coalescedCommentIDs(t, issueID), latestTriggerCommentID(t, issueID))
+	for _, want := range []string{first.id, second.id} {
+		if want == "" || !containsID(ids, want) {
+			t.Errorf("comment delivery plan %v does not cover %q", ids, want)
+		}
+	}
+}
 
-	if n := countPendingTasks(t, issueID); n != 1 {
-		t.Errorf("expected 1 pending task after @mention on done issue, got %d", n)
+func TestCommentTriggersCoalesceAcrossThreads(t *testing.T) {
+	agentID := getAgentID(t)
+	issueID := createIssueAssignedToAgent(t, "Issue-wide queued comment merge", agentID)
+	t.Cleanup(func() {
+		clearTasks(t, issueID)
+		authRequest(t, "DELETE", "/api/issues/"+issueID, nil).Body.Close()
+	})
+	if n := countPendingTasksForAgent(t, issueID, agentID); n != 1 {
+		t.Fatalf("expected an existing assignment task, got %d", n)
+	}
+	mention := fmt.Sprintf("[@Agent](mention://agent/%s) ", agentID)
+	first := postComment(t, issueID, mention+"Check the first result", nil)
+	second := postComment(t, issueID, mention+"Check the second result", nil)
+	if n := countPendingTasksForAgent(t, issueID, agentID); n != 1 {
+		t.Fatalf("expected one queued task, got %d", n)
+	}
+	if got := latestTriggerCommentID(t, issueID); got != second {
+		t.Errorf("trigger = %s, want %s", got, second)
+	}
+	if got := coalescedCommentIDs(t, issueID); !containsID(got, first) {
+		t.Errorf("coalesced comments = %v, missing %s", got, first)
 	}
 }
 
@@ -697,61 +782,36 @@ func TestDeleteCommentCancelsTriggeredTasks(t *testing.T) {
 	})
 }
 
-// TestCommentThreadsQueueSeparatelyFromAssignment verifies that each root
-// comment queues independently of other threads and the assignment task.
-func TestCommentThreadsQueueSeparatelyFromAssignment(t *testing.T) {
+func TestReviewAndBlockedIssuesAcceptDeliberateCommentHandoffs(t *testing.T) {
 	agentID := getAgentID(t)
-	issueID := createIssueAssignedToAgent(t, "Coalescing test", agentID)
-	t.Cleanup(func() {
-		clearTasks(t, issueID)
-		resp := authRequest(t, "DELETE", "/api/issues/"+issueID, nil)
-		resp.Body.Close()
-	})
-
-	// Distinct root comments must not merge with each other or the assignment.
-	first := postComment(t, issueID, "First comment", nil)
-	second := postComment(t, issueID, "Second comment", nil)
-
-	if n := countPendingTasks(t, issueID); n != 3 {
-		t.Fatalf("expected assignment plus two independent thread tasks, got %d", n)
-	}
-	for _, id := range []string{first, second} {
-		var count int
-		if err := testPool.QueryRow(context.Background(), `SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND trigger_comment_id=$3 AND cardinality(coalesced_comment_ids)=0`, issueID, agentID, id).Scan(&count); err != nil {
-			t.Fatal(err)
-		}
-		if count != 1 {
-			t.Errorf("comment %s should own exactly one unmerged task, got %d", id, count)
-		}
-	}
-}
-
-// TestCommentTriggerMentionAssigneeDoneIssue verifies that @mentioning the
-// assigned agent on a done issue still triggers execution. Previously the
-// assignee was unconditionally skipped in the mention path (assuming
-// on_comment handled it), but on_comment is suppressed for terminal statuses.
-func TestCommentTriggerMentionAssigneeDoneIssue(t *testing.T) {
-	agentID := getAgentID(t)
-
-	// Create an issue assigned to the agent, then mark it done.
-	issueID := createIssueAssignedToAgent(t, "Mention-assignee-done test", agentID)
-	clearTasks(t, issueID) // clear any tasks from assignment
-	resp := authRequest(t, "PUT", "/api/issues/"+issueID, map[string]any{
-		"status": "done",
-	})
-	resp.Body.Close()
-
-	t.Cleanup(func() {
-		clearTasks(t, issueID)
-		resp := authRequest(t, "DELETE", "/api/issues/"+issueID, nil)
-		resp.Body.Close()
-	})
-
-	// @mention the assigned agent on the done issue — should trigger.
-	content := fmt.Sprintf("[@Agent](mention://agent/%s) reopen this please", agentID)
-	postComment(t, issueID, content, nil)
-
-	if n := countPendingTasks(t, issueID); n != 1 {
-		t.Errorf("expected 1 pending task after @mention of assignee on done issue, got %d", n)
+	for _, status := range []string{"in_review", "blocked"} {
+		t.Run(status, func(t *testing.T) {
+			issueID := createIssue(t, "Review or blocked handoff")
+			t.Cleanup(func() {
+				clearTasks(t, issueID)
+				authRequest(t, "DELETE", "/api/issues/"+issueID, nil).Body.Close()
+			})
+			for _, fields := range []map[string]any{
+				{"status": status},
+				{"assignee_type": "agent", "assignee_id": agentID},
+			} {
+				resp := authRequest(t, "PUT", "/api/issues/"+issueID, fields)
+				resp.Body.Close()
+				if resp.StatusCode != 200 {
+					t.Fatalf("update issue: HTTP %d", resp.StatusCode)
+				}
+			}
+			postComment(t, issueID, "General observation for the issue record", nil)
+			if n := countPendingTasks(t, issueID); n != 0 {
+				t.Fatalf("fresh coding tasks = %d, want 0", n)
+			}
+			id := postComment(t, issueID, fmt.Sprintf("[@Agent](mention://agent/%s) review this result", agentID), nil)
+			if n := countPendingTasks(t, issueID); n != 1 {
+				t.Fatalf("handoff tasks = %d, want 1", n)
+			}
+			if got := latestTriggerCommentID(t, issueID); got != id {
+				t.Fatalf("handoff trigger = %s, want %s", got, id)
+			}
+		})
 	}
 }
