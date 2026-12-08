@@ -278,14 +278,24 @@ multica agent update <agent-id> --mcp-config-file ./mcp.json
 ### Agent run history
 
 `multica agent tasks <agent-id> --limit 200` returns the newest page of runs.
-The default and maximum page size is 200. If more runs exist, stderr prints a
-cursor; pass it unchanged as `--before '<cursor>'` to read the next page.
-`--output json` keeps the array output and includes usage for that page only.
+The default and maximum page size is 200. With `--output json` a page is the
+envelope `{"tasks": [...], "next_cursor": ...}`; `next_cursor` is null on the
+final page, and passing it unchanged as `--before '<cursor>'` reads the next
+one. Table mode reports the same continuation on stderr instead. Usage covers
+that page only.
+
+A cursor is the boundary run's timestamp and id joined by a pipe, and the
+timestamp keeps its microseconds, e.g.
+`2026-12-06T12:40:56.061572Z|01a24b5f-2401-7c00-8b97-bd9f0515a4cd`. Copy
+`next_cursor` instead of rebuilding a cursor from a row you already have: a
+timestamp truncated to whole seconds reads as earlier than the row it came from
+and skips every run created inside that second.
 
 The corresponding `GET /api/agents/{id}/tasks` endpoint accepts `limit` and
 `before`, and keeps its JSON array response. The `X-Agent-Tasks-Next-Cursor`
 response header supplies the next cursor; its absence marks the final page.
-Cursors preserve `(created_at, id)` order, including timestamp precision.
+Cursors preserve `(created_at, id)` order, including timestamp precision, and
+each row's `created_at` carries the precision of the cursor minted from it.
 Invalid limits or cursors return HTTP 400; limits above 200 are capped.
 Clients that do not follow the cursor receive only the newest 200 runs.
 
