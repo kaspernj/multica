@@ -210,14 +210,27 @@ reference (`in_progress` on start, `in_review` on delivery) do not apply.
   ends: finishing a step means moving the issue to the next status yourself,
   with the command the block names. A column can also name a "needs changes"
   status that sends the issue back.
-- **Entering a step you handle starts your run.** Even when your own run makes
-  the move, a run for the new step queues behind the current one, and the
-  write skips your own event wakeups so one change starts one run. Do not add
-  a wakeup to catch it.
+- **Entering a step you handle starts your run.** The step's handler is the
+  target whether or not they already own the issue and whether or not their
+  own run made the move — neither equality suppresses the dispatch. The new run
+  queues behind the current one, and the write skips your own event wakeups so
+  one change starts one run. Do not add a wakeup to catch it.
+- **A waiting run absorbs the next handoff.** The entry dispatches only while
+  that issue and handler hold no run in `queued` or `dispatched`; entering a
+  handled step while one waits starts nothing new. A `running` task does not
+  block it, and re-selecting the status the issue already holds enters no step.
+- **The write says whether a run started.** `issue status`, `issue update` and
+  `issue assign` with `--output json` return `run_outcome`: the target plus
+  `status` and `reason_code` (`queued`, `coalesced`, `deferred`, `blocked`). A
+  write that succeeds and starts nothing carries its reason there — read it
+  before concluding the handoff is broken.
 - **A step without a handler starts nothing.** Entering it keeps the
   assignee and queues no run. If you move the issue into such a step and its
   work is still yours, keep working in this run; ending the run there leaves
-  the issue waiting for someone to pick it up.
+  the issue waiting for someone to pick it up. To wake that owner anyway,
+  re-dispatch them with `multica issue rerun-task <run-id>` (run ids come from
+  `multica issue runs <issue-id> --full-id`); to make the column wake them by
+  itself, give it a handler with `multica workflow handoff set`.
 - **A run works one step.** A run is bound to the status the issue was at when
   it was queued, and moves along with your own status changes. If someone else
   moves the issue while you work, your status changes are refused with
