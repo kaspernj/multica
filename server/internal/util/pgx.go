@@ -113,6 +113,16 @@ func TimestampToNanoPtr(t pgtype.Timestamptz) *string {
 	return &s
 }
 
+// TimestampToNanoString is TimestampToNanoPtr for a response field that has no
+// null state: an unset timestamp renders as "" exactly as TimestampToString
+// does, only without losing the microseconds a cursor is built from.
+func TimestampToNanoString(t pgtype.Timestamptz) string {
+	if !t.Valid {
+		return ""
+	}
+	return t.Time.Format(time.RFC3339Nano)
+}
+
 // DateToPtr formats a pgtype.Date as a date-only "YYYY-MM-DD" string, or nil
 // when unset. Issue start_date/due_date are calendar days with no time-of-day
 // or timezone, so they must never be rendered through an instant.
