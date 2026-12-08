@@ -17,7 +17,7 @@ import { Text } from "@/components/ui/text";
 import { ActorAvatar } from "@/components/ui/actor-avatar";
 import { RunCancelButton } from "./run-cancel-button";
 import { useActorLookup } from "@/data/use-actor-name";
-import { runFailureBadgeLabel, runCancellationBadgeLabel } from "@/lib/run-failure-badge";
+import { runFailureBadgeLabel, runCancellationBadgeKey } from "@/lib/run-failure-badge";
 import { timeAgo } from "@/lib/time-ago";
 import { useT } from "@/lib/i18n";
 import { isCancellableRunStatus, runTranscriptRoute } from "@/lib/run-transcript";
@@ -107,12 +107,18 @@ export function StatusBadge({ task }: { task: AgentTask }) {
   // Surface the recorded reason inline so users don't have to drill in.
   // `cancelled` has its own allowlist: the STOE-3000 reasons land on a
   // cancelled row, so reading only `failed` left them showing the bare status
-  // word. Missing / empty / unrecognised stays as just the status word.
+  // word. The cancellation copy comes from the `issues` bundle rather than the
+  // English badge map, because the status word next to it is translated.
+  // Missing / empty / unrecognised stays as just the status word.
+  const cancellationKey =
+    task.status === "cancelled"
+      ? runCancellationBadgeKey(task.failure_reason)
+      : undefined;
   const reasonLabel =
     task.status === "failed"
       ? runFailureBadgeLabel(task.failure_reason)
-      : task.status === "cancelled"
-        ? runCancellationBadgeLabel(task.failure_reason)
+      : cancellationKey
+        ? t(cancellationKey)
         : undefined;
   if (reasonLabel) {
     return (
