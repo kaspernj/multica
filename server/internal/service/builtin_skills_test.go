@@ -717,12 +717,15 @@ func TestPlatformSkillCoversPlatformContracts(t *testing.T) {
 				// STOE-3046: which issue write starts the handler's run is now
 				// measured rather than inferred. Handler identity never
 				// suppresses it, a waiting run does, and the write itself
-				// reports which happened. Pin the rule and the wake for a
-				// step that has no handler.
+				// reports which happened. Pin the rule, when the report is
+				// absent, and the wake for a step that has no handler.
 				"neither equality suppresses the dispatch",
 				"A waiting run absorbs the next handoff",
+				"A run a wakeup rule",
 				"`run_outcome`",
+				"never a dispatch candidate",
 				"multica issue rerun-task <run-id>",
+				"it replays that run's agent and trigger",
 			},
 		},
 		{

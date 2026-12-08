@@ -215,20 +215,29 @@ reference (`in_progress` on start, `in_review` on delivery) do not apply.
   own run made the move — neither equality suppresses the dispatch. The new run
   queues behind the current one, and the write skips your own event wakeups so
   one change starts one run. Do not add a wakeup to catch it.
-- **A waiting run absorbs the next handoff.** The entry dispatches only while
-  that issue and handler hold no run in `queued` or `dispatched`; entering a
-  handled step while one waits starts nothing new. A `running` task does not
-  block it, and re-selecting the status the issue already holds enters no step.
-- **The write says whether a run started.** `issue status`, `issue update` and
-  `issue assign` with `--output json` return `run_outcome`: the target plus
-  `status` and `reason_code` (`queued`, `coalesced`, `deferred`, `blocked`). A
-  write that succeeds and starts nothing carries its reason there — read it
-  before concluding the handoff is broken.
+- **A waiting run absorbs the next handoff.** The entry skips dispatch when
+  that issue and handler already hold a `queued` or `dispatched` run, or a
+  `deferred` run still waiting for channel media to bind. A run a wakeup rule
+  created never absorbs it, and once the issue has a linked PR head, only a
+  pending run stamped with that same head absorbs it — after the head moves,
+  the entry dispatches again. A `running` task does not block it, and
+  re-selecting the status the issue already holds enters no step.
+- **The write says whether a run started.** When a write could have started
+  one, `issue status`, `issue update` and `issue assign` with `--output json`
+  report it in `run_outcome`: `status` is `queued`, `coalesced`, `deferred` or
+  `blocked`, and `reason_code` is the stable dispatch reason behind it. The
+  field is absent when the write was never a dispatch candidate — the status
+  did not change, the step names no handler, the assignee is a member, or the
+  assignee is one you may not invoke. Absence means nothing was attempted, not
+  that a handoff was suppressed: read the step's handler with
+  `multica project workflow get <project-id>` before concluding it is broken.
 - **A step without a handler starts nothing.** Entering it keeps the
   assignee and queues no run. If you move the issue into such a step and its
   work is still yours, keep working in this run; ending the run there leaves
   the issue waiting for someone to pick it up. To wake that owner anyway,
-  re-dispatch them with `multica issue rerun-task <run-id>` (run ids come from
+  re-dispatch one of their earlier runs with
+  `multica issue rerun-task <run-id>` — it replays that run's agent and trigger
+  context, so choose a run whose agent is the owner you want (ids from
   `multica issue runs <issue-id> --full-id`); to make the column wake them by
   itself, give it a handler with `multica workflow handoff set`.
 - **A run works one step.** A run is bound to the status the issue was at when
