@@ -1975,6 +1975,9 @@ func (h *Handler) CancelTaskByUser(w http.ResponseWriter, r *http.Request) {
 		QueueAction:                queueAction,
 		CancelledBy:                h.taskCancellationActor(r.Context(), actorType, actorID),
 		UserInitiated:              true,
+		// Stopping a run nobody claimed must not end the card's claim on its
+		// agent: a queued wake goes back to the rule that started it.
+		RearmWakeupLeg: true,
 	})
 	if errors.Is(err, service.ErrTaskNoLongerQueued) {
 		writeError(w, http.StatusConflict, err.Error())

@@ -2982,6 +2982,11 @@ type CancelTaskOptions struct {
 	// delegated-failure recovery signal planned into the task; automatic
 	// cancellations must leave that signal replayable.
 	UserInitiated bool
+	// RearmWakeupLeg hands a cancelled run that never reached a daemon back to
+	// the wakeup rule that started it, so stopping the run cannot quietly orphan
+	// the card. Only a caller that stops one run someone asked for sets it: a
+	// workflow that withdraws a whole hand-off has to keep its promise void.
+	RearmWakeupLeg bool
 }
 
 // CancelTask cancels a single task by ID for an automatic server path. It does
@@ -3004,8 +3009,27 @@ func (s *TaskService) CancelTask(ctx context.Context, taskID pgtype.UUID) (*db.A
 // CancelTaskByUser is the explicit issue-task cancellation path. Unlike an
 // automatic server cancellation, it terminally acknowledges any delegated-
 // failure recovery signal carried by the task so the sweeper respects the
-// user's decision instead of recreating the task.
+// user's decision instead of recreating the task. A queued run a wakeup rule
+// started is handed back to that rule, because the caller stopped the run, not
+// the card's claim on the agent.
 func (s *TaskService) CancelTaskByUser(ctx context.Context, taskID pgtype.UUID, actor TaskCancellationActor) (*db.AgentTaskQueue, error) {
+	result, err := s.CancelTaskWithResult(ctx, taskID, CancelTaskOptions{
+		ClientSupportsDraftRestore: true,
+		CancelledBy:                actor,
+		UserInitiated:              true,
+		RearmWakeupLeg:             true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &result.Task, nil
+}
+
+// CancelTaskForHandoff stops a run as part of a workflow transition rather than
+// because anyone asked about that run: the card changed hands, and the previous
+// handler's queued promise moved with it. It keeps the cancellation terminal,
+// where CancelTaskByUser would hand the run back to its wakeup rule.
+func (s *TaskService) CancelTaskForHandoff(ctx context.Context, taskID pgtype.UUID, actor TaskCancellationActor) (*db.AgentTaskQueue, error) {
 	result, err := s.CancelTaskWithResult(ctx, taskID, CancelTaskOptions{
 		ClientSupportsDraftRestore: true,
 		CancelledBy:                actor,
@@ -3150,6 +3174,9 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 
 	slog.Info("task cancelled", "task_id", util.UUIDToString(task.ID), "issue_id", util.UUIDToString(task.IssueID))
 	s.captureTaskCancelled(ctx, task)
+	if opts.RearmWakeupLeg {
+		s.rearmCancelledWakeupLeg(ctx, task)
+	}
 	s.publishRequeuedChatTasks(ctx, queuedChat)
 	if !opts.QueuedOnly {
 		cancelledChatMessage = s.finalizeCancelledChatMessage(ctx, task, opts)
