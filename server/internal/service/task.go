@@ -5483,10 +5483,8 @@ func (s *TaskService) FailTaskWithTransition(ctx context.Context, taskID pgtype.
 		// count at READ COMMITTED and takes no lock, so a rerun can always commit
 		// between it and the insert below; it only saves the work when a
 		// successor is already visible and gives the skip a readable log line.
-		// Correctness under that race belongs to CreateRetryTask's
-		// ON CONFLICT DO NOTHING, which yields the slot instead of raising and so
-		// can never abort this transaction — which also carries the parent's
-		// failed status.
+		// The queue gate and CreateRetryTask's ON CONFLICT DO NOTHING handle
+		// that race without aborting the transaction that fails the parent.
 		createRetry := wantRetry
 		if createRetry {
 			successor, herr := hasRunnableSuccessor(ctx, qtx, t)
@@ -5553,12 +5551,9 @@ func (s *TaskService) FailTaskWithTransition(ctx context.Context, taskID pgtype.
 					retried = &child
 				}
 			case errors.Is(cerr, pgx.ErrNoRows):
-				// The statement wrote nothing: either the owning workspace was
-				// torn down mid-flight, or a rerun took the pending slot after
-				// the unlocked check above (ON CONFLICT DO NOTHING). Neither is
-				// a reason to abort — this transaction still owns the parent's
-				// failed status, and losing that would leave the task stuck in
-				// 'running'. Record the failure and move on without a retry.
+				// The issue closed, the workspace was torn down, or a successor
+				// took the thread slot after the unlocked check above. Commit
+				// the parent's failure without a retry.
 				slog.Info("fail task auto-retry not created: no row written",
 					"task_id", util.UUIDToString(taskID),
 					"issue_id", util.UUIDToString(t.IssueID),

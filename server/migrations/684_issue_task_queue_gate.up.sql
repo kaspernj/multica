@@ -11,7 +11,10 @@ DECLARE
     occupant agent_task_queue%ROWTYPE;
     pair_lock bigint;
 BEGIN
-    IF NEW.issue_id IS NULL OR NEW.status <> 'queued' THEN
+    IF NEW.issue_id IS NULL OR (
+        NEW.status <> 'queued'
+        AND NOT (TG_OP = 'INSERT' AND NEW.status = 'deferred' AND NEW.retry_of_task_id IS NOT NULL)
+    ) THEN
         RETURN NEW;
     END IF;
     IF TG_OP = 'UPDATE' AND OLD.status = 'queued'
@@ -34,10 +37,18 @@ BEGIN
         WHERE i.id = NEW.issue_id;
     END IF;
     IF issue_status_key IN ('done', 'cancelled') OR issue_status_category IN ('done', 'closed') THEN
-        IF TG_OP = 'UPDATE' THEN
+        -- CreateRetryTask runs inside the transaction that records the
+        -- parent's failure. An empty result lets that transaction commit.
+        IF TG_OP = 'UPDATE' OR NEW.retry_of_task_id IS NOT NULL THEN
             RETURN NULL;
         END IF;
         RAISE EXCEPTION 'issue is done or cancelled' USING ERRCODE = '23514', CONSTRAINT = 'issue_task_queue_terminal_issue';
+    END IF;
+
+    -- A backed-off retry needed the terminal check, but has no queued slot
+    -- to reserve until promotion.
+    IF NEW.status <> 'queued' THEN
+        RETURN NEW;
     END IF;
 
     pair_lock := hashtextextended('issue-task-queue:' || NEW.issue_id || ':' || NEW.agent_id, 0);
@@ -62,7 +73,14 @@ BEGIN
         RETURN NULL;
     END IF;
 
-    IF TG_OP = 'INSERT'
+    IF TG_OP = 'INSERT' AND NEW.retry_of_task_id IS NOT NULL THEN
+        -- A retry inherits the parent's evidence, but is never a new comment
+        -- trigger. Yield to a same-thread successor without raising. A
+        -- different thread cannot cover the failed input, so park the retry.
+        IF occupant.comment_thread_id IS NOT DISTINCT FROM NEW.comment_thread_id THEN
+            RETURN NULL;
+        END IF;
+    ELSIF TG_OP = 'INSERT'
        AND NEW.trigger_evidence_kind IN ('comment', 'issue_assignment')
        AND COALESCE(occupant.trigger_evidence_kind, 'comment') IN ('comment', 'issue_assignment')
        AND NEW.context->>'wakeup_id' IS NULL AND occupant.context->>'wakeup_id' IS NULL
@@ -78,9 +96,7 @@ BEGIN
         -- query. A plain assignment can reuse this leg without adding work.
         RAISE unique_violation USING MESSAGE = 'issue agent already has a queued task',
             CONSTRAINT = 'idx_one_queued_task_per_issue_agent';
-    END IF;
-
-    IF TG_OP = 'INSERT'
+    ELSIF TG_OP = 'INSERT'
        AND NEW.trigger_evidence_kind = 'comment'
        AND occupant.comment_thread_id IS NOT DISTINCT FROM NEW.comment_thread_id
        AND COALESCE(NEW.context->>'head_sha', '') <> ''
