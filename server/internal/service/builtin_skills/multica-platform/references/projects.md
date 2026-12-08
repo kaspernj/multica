@@ -222,15 +222,17 @@ reference (`in_progress` on start, `in_review` on delivery) do not apply.
   pending run stamped with that same head absorbs it — after the head moves,
   the entry dispatches again. A `running` task does not block it, and
   re-selecting the status the issue already holds enters no step.
-- **The write says whether a run started.** When a write could have started
-  one, `issue status`, `issue update` and `issue assign` with `--output json`
-  report it in `run_outcome`: `status` is `queued`, `coalesced`, `deferred` or
-  `blocked`, and `reason_code` is the stable dispatch reason behind it. The
-  field is absent when the write was never a dispatch candidate — the status
-  did not change, the step names no handler, the assignee is a member, or the
-  assignee is one you may not invoke. Absence means nothing was attempted, not
-  that a handoff was suppressed: read the step's handler with
-  `multica project workflow get <project-id>` before concluding it is broken.
+- **The write says whether a run started.** On a build with issue-write outcome
+  support — the deployed build has it, an older one sends no field at all —
+  `issue status`, `issue update` and `issue assign` with `--output json` report
+  `run_outcome`: `status` is `queued`, `coalesced`, `deferred` or `blocked`, and
+  `reason_code` is the stable dispatch reason behind it. Absence carries no
+  single meaning. The write may never have entered the dispatch path — the
+  status did not change, the step names no handler, the assignee is a member —
+  or the run may have started and the server withheld the receipt because you
+  may not invoke that assignee. So an absent field proves nothing on its own:
+  read the step's handler with `multica project workflow get <project-id>`, and
+  whether a run exists at all with `multica issue runs <issue-id>`.
 - **A step without a handler starts nothing.** Entering it keeps the
   assignee and queues no run. If you move the issue into such a step and its
   work is still yours, keep working in this run; ending the run there leaves
