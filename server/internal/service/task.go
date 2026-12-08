@@ -3186,6 +3186,12 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 	if errors.Is(err, ErrTaskNoLongerQueued) {
 		return nil, err
 	}
+	if errors.Is(err, ErrWakeLegUnrecoverable) {
+		// Refused rather than failed: the run is still queued, and the caller's
+		// next move is spelled out in the message. Wrapping it in "cancel task:"
+		// would bury the part that says what to do.
+		return nil, err
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		existing, err := s.Queries.GetAgentTask(ctx, taskID)
 		if err != nil {

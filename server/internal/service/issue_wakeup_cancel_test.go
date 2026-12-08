@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -326,6 +327,28 @@ func TestHandoffCancelKeepsTheWakeupSpent(t *testing.T) {
 	}
 }
 
+// A rule that no longer exists has nothing to hand back and nobody to hand it to:
+// deleting it is the end of that wake. The refusal must not reach this Stop — a
+// cancelled deletion would leave the caller unable to remove the run at all.
+func TestCancellingALegOfADeletedRuleStaysTerminal(t *testing.T) {
+	f, s, issue, agent := conditionFixture(t)
+	id := wakeReviewer(t, f, s, issue, agent)
+	leg := wakeLeg(t, f, id)
+	f.Exec(t, "DELETE FROM issue_wakeup WHERE id=$1", util.UUIDToString(id))
+
+	if _, err := f.svc.TaskSvc.CancelTaskByUser(context.Background(), parseTestUUID(t, leg),
+		TaskCancellationActor{Type: "member", ID: parseTestUUID(t, f.UserID)}); err != nil {
+		t.Fatalf("stopping a leg whose rule was deleted: %v", err)
+	}
+	if n := f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE id=$1 AND status='cancelled'", leg); n != 1 {
+		t.Fatalf("the leg is not cancelled: %d row(s)", n)
+	}
+	drainTick(t, s, parseTestUUID(t, f.WorkspaceID))
+	if n := f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND status IN ('queued','deferred') AND dispatched_at IS NULL", issue, agent); n != 0 {
+		t.Fatalf("a deleted rule started %d legs, want none", n)
+	}
+}
+
 // A run that came from no wakeup rule has no trigger to return: assignment, a
 // mention, a chat turn or an autopilot started it, and the card keeps that promise
 // through its assignee, not through a queue row. The Stop stays a plain Stop — no
@@ -345,5 +368,137 @@ func TestCancellingARunWithNoWakeupSourceStartsNothing(t *testing.T) {
 	}
 	if n := f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE id=$1 AND status='cancelled'", plain); n != 1 {
 		t.Fatalf("the plain run %s was not cancelled", plain)
+	}
+}
+
+// The seven-day receipt prune ran ahead of the recovery it is supposed to serve: a
+// wake leg left unclaimed for a week lost the very input an explicit Stop hands
+// back, so the cancellation committed an orphan again — same end state as the
+// incident, just seven days later. The prune now leaves an input alone while the run
+// that consumed it can still be stopped before any daemon claims it.
+func TestPruningKeepsTheTriggerOfAStoppableRun(t *testing.T) {
+	f, s, issue, agent := conditionFixture(t)
+	actor := TaskCancellationActor{Type: "member", ID: parseTestUUID(t, f.UserID)}
+	id := wakeReviewer(t, f, s, issue, agent)
+	leg := wakeLeg(t, f, id)
+	f.Exec(t, "UPDATE issue_wakeup_receipt SET processed_at = now() - interval '8 days' WHERE task_id=$1", leg)
+
+	// The ordinary scheduler pass runs the existing cleanup; nothing new is added.
+	drainTick(t, s, parseTestUUID(t, f.WorkspaceID))
+	if n := f.Count(t, "SELECT count(*) FROM issue_wakeup_receipt WHERE task_id=$1", leg); n != 1 {
+		t.Fatalf("the prune deleted the input of a still-stoppable run: %d row(s) left", n)
+	}
+	if _, err := f.svc.TaskSvc.CancelTaskByUser(context.Background(), parseTestUUID(t, leg), actor); err != nil {
+		t.Fatalf("stopping an aged but still-unclaimed leg failed: %v", err)
+	}
+	if n := wakeInputs(t, f, id); n != 1 {
+		t.Fatalf("the aged leg left %d inputs, want the firing back", n)
+	}
+	drainTick(t, s, parseTestUUID(t, f.WorkspaceID))
+	if n := wakeQueuedLegs(t, f, id); n != 1 {
+		t.Fatalf("queued legs after the pass = %d, want the replacement", n)
+	}
+}
+
+// The exception is bounded to a leg its caller can still stop. Once a daemon has
+// claimed the run its input is evidence of a delivery, so the seven-day window still
+// closes and retention does not quietly become unbounded.
+func TestPruningStillExpiresTheTriggerOfADeliveredRun(t *testing.T) {
+	f, s, issue, agent := conditionFixture(t)
+	id := wakeReviewer(t, f, s, issue, agent)
+	leg := wakeLeg(t, f, id)
+	wakeStart(t, f, leg)
+	f.Exec(t, "UPDATE issue_wakeup_receipt SET processed_at = now() - interval '8 days' WHERE task_id=$1", leg)
+
+	drainTick(t, s, parseTestUUID(t, f.WorkspaceID))
+	if n := f.Count(t, "SELECT count(*) FROM issue_wakeup_receipt WHERE task_id=$1", leg); n != 0 {
+		t.Fatalf("the prune kept %d input(s) of a run a daemon already claimed", n)
+	}
+	if n := f.Count(t, "SELECT count(*) FROM issue_wakeup WHERE id=$1", id); n != 1 {
+		t.Fatalf("the rule row went missing: %d", n)
+	}
+}
+
+// The retention is for a wake someone can still take back, not for a wake that was
+// ended on purpose. Turning a rule off withdraws its run, so the input it discarded
+// belongs to a cancelled row and expires on schedule — otherwise an off rule would
+// accumulate inputs forever, and a later edit could hand them to a fresh leg.
+func TestPruningDoesNotResurrectTheWakeOfADisabledRule(t *testing.T) {
+	f, s, issue, agent := conditionFixture(t)
+	id := wakeReviewer(t, f, s, issue, agent)
+	if _, err := s.Disable(context.Background(), issue, id, parseTestUUID(t, f.UserID)); err != nil {
+		t.Fatal(err)
+	}
+	f.Exec(t, "UPDATE issue_wakeup_receipt SET processed_at = now() - interval '8 days' WHERE wakeup_id=$1", util.UUIDToString(id))
+
+	drainTick(t, s, parseTestUUID(t, f.WorkspaceID))
+	if n := f.Count(t, "SELECT count(*) FROM issue_wakeup_receipt WHERE wakeup_id=$1", util.UUIDToString(id)); n != 0 {
+		t.Fatalf("the prune kept %d input(s) of a rule that was turned off", n)
+	}
+	drainTick(t, s, parseTestUUID(t, f.WorkspaceID))
+	if n := wakeRuns(t, f, id); n != 1 {
+		t.Fatalf("runs of the disabled rule = %d, want only the leg its withdrawal took", n)
+	}
+}
+
+// A firing pruned before this fix, or deleted by hand, cannot be handed back. The
+// Stop says so rather than committing the orphan: the run stays queued, so the card
+// is still owned, and the refusal names the move that works — wake the rule again,
+// then stop the run, which now completes and leaves a replacement leg behind.
+func TestStopRefusedWhenTheTriggerIsAlreadyGone(t *testing.T) {
+	f, s, issue, agent := conditionFixture(t)
+	actor := TaskCancellationActor{Type: "member", ID: parseTestUUID(t, f.UserID)}
+	id := wakeReviewer(t, f, s, issue, agent)
+	leg := wakeLeg(t, f, id)
+	f.Exec(t, "DELETE FROM issue_wakeup_receipt WHERE task_id=$1", leg)
+
+	if _, err := f.svc.TaskSvc.CancelTaskByUser(context.Background(), parseTestUUID(t, leg), actor); !errors.Is(err, ErrWakeLegUnrecoverable) {
+		t.Fatalf("stopping the card's only wake with no trigger left returned %v, want the refusal", err)
+	}
+	if n := f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE id=$1 AND status='queued'", leg); n != 1 {
+		t.Fatalf("the refused Stop did not leave the leg queued: %d row(s)", n)
+	}
+	if n := f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE id=$1 AND status='cancelled'", leg); n != 0 {
+		t.Fatalf("the refused Stop cancelled the row after all: %d", n)
+	}
+
+	if err := s.Trigger(context.Background(), issue, id, parseTestUUID(t, f.UserID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.TaskSvc.CancelTaskByUser(context.Background(), parseTestUUID(t, leg), actor); err != nil {
+		t.Fatalf("the Stop after re-arming the rule failed: %v", err)
+	}
+	drainTick(t, s, parseTestUUID(t, f.WorkspaceID))
+	if n := wakeQueuedLegs(t, f, id); n != 1 {
+		t.Fatalf("queued legs after the recovery = %d, want the one replacement", n)
+	}
+}
+
+// The refusal is only for a wake that is genuinely gone. A scheduled rule re-arms on
+// its own clock, and a card that still holds another unclaimed run for that agent
+// keeps its owner through the platform's join, so neither Stop is blocked by a
+// firing nobody kept.
+func TestLostTriggerOnlyRefusesAWakeThatIsGone(t *testing.T) {
+	for _, holder := range []string{"schedule", "survivor run"} {
+		t.Run(holder, func(t *testing.T) {
+			f, s, issue, agent := conditionFixture(t)
+			actor := TaskCancellationActor{Type: "member", ID: parseTestUUID(t, f.UserID)}
+			id := wakeReviewer(t, f, s, issue, agent)
+			leg := wakeLeg(t, f, id)
+			switch holder {
+			case "schedule":
+				f.Exec(t, "UPDATE issue_wakeup SET kind='every', interval_seconds=3600, next_fire_at=now()+interval '1 hour' WHERE id=$1", id)
+			case "survivor run":
+				wakeWaitingRun(t, f, issue, agent, f.UserID)
+			}
+			f.Exec(t, "DELETE FROM issue_wakeup_receipt WHERE task_id=$1", leg)
+
+			if _, err := f.svc.TaskSvc.CancelTaskByUser(context.Background(), parseTestUUID(t, leg), actor); err != nil {
+				t.Fatalf("the Stop of a wake still held by the %s was refused: %v", holder, err)
+			}
+			if n := f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE id=$1 AND status='cancelled'", leg); n != 1 {
+				t.Fatalf("the leg %s was not cancelled: %d row(s)", leg, n)
+			}
+		})
 	}
 }

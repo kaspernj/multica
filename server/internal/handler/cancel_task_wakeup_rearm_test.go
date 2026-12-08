@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -246,5 +247,76 @@ func TestCancelQueuedAssignmentRunByUserStartsNothing(t *testing.T) {
 	dbfx.QueryRow(t, `SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND status IN ('queued','deferred')`, issue).Scan(&queued)
 	if queued != 0 {
 		t.Fatalf("stopping a non-wakeup run invented %d queued runs on the card, want none", queued)
+	}
+}
+
+// The recovery only works while the firing is still there for the Stop to hand back,
+// and the scheduler's seven-day receipt prune used to run ahead of that: a wake leg
+// that no daemon claimed inside the week lost its input, so this Stop committed the
+// same orphan as the incident, seven days later and with no manual trigger in sight.
+// The prune now keeps an input while the run that consumed it is still stoppable,
+// which the route's own scheduler pass has to prove.
+func TestCancelQueuedWakeupLegAfterReceiptPruningRearsTheCard(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	_, _, wakeup, leg := wakeLegFixture(t, "continuous")
+	dbfx.Exec(t, "UPDATE issue_wakeup_receipt SET processed_at = now() - interval '8 days' WHERE task_id=$1", leg)
+
+	// The ordinary pass, not a new sweeper: TickWorkspaces runs the existing cleanup.
+	wakeTickNow(t)
+	var kept int
+	dbfx.QueryRow(t, "SELECT count(*) FROM issue_wakeup_receipt WHERE task_id=$1", leg).Scan(&kept)
+	if kept != 1 {
+		t.Fatalf("the prune deleted the trigger of a run nobody ever claimed: %d row(s) left", kept)
+	}
+
+	if code, body := stopWakeupRun(t, nil, leg); code != http.StatusOK {
+		t.Fatalf("cancel of an aged but stoppable leg %d: %s", code, body)
+	}
+	if n := wakePendingInputs(t, wakeup); n != 1 {
+		t.Fatalf("the aged Stop left %d inputs on the rule, want the firing back as 1", n)
+	}
+	wakeTickNow(t)
+	if n := wakeQueuedLegs(t, wakeup); n != 1 {
+		t.Fatalf("queued legs after the pass = %d, want the replacement with no manual trigger", n)
+	}
+}
+
+// Once the firing is gone there is nothing to hand back, and committing the Stop would
+// be the orphan with a 200 on it. The route refuses instead and names the caller's two
+// moves; waking the rule again is one of them, so the test takes it and shows the same
+// Stop then succeeding while the card keeps its wake.
+func TestCancelQueuedWakeupLegWithMissingTriggerIsRefusedByAPI(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	issue, _, wakeup, leg := wakeLegFixture(t, "continuous")
+	dbfx.Exec(t, "DELETE FROM issue_wakeup_receipt WHERE task_id=$1", leg)
+
+	code, body := stopWakeupRun(t, nil, leg)
+	if code != http.StatusConflict {
+		t.Fatalf("a Stop with no trigger left returned %d: %s", code, body)
+	}
+	if !strings.Contains(body, "wake_leg_unrecoverable") || !strings.Contains(body, wakeup) {
+		t.Fatalf("the refusal does not carry the code and the rule it is about: %s", body)
+	}
+	if got := taskStatus(t, leg); got != "queued" {
+		t.Fatalf("the refused Stop left the run %s, want the card still owned by a queued leg", got)
+	}
+
+	svc := service.IssueWakeupService{Tasks: testHandler.TaskService}
+	if err := svc.Trigger(context.Background(), parseUUID(issue), parseUUID(wakeup), parseUUID(testUserID)); err != nil {
+		t.Fatalf("the recovery the refusal names: %v", err)
+	}
+	if code, body := stopWakeupRun(t, nil, leg); code != http.StatusOK {
+		t.Fatalf("the Stop after waking the rule again %d: %s", code, body)
+	}
+	if got := taskStatus(t, leg); got != "cancelled" {
+		t.Fatalf("the leg is %s after the recovery Stop", got)
+	}
+	wakeTickNow(t)
+	if n := wakeQueuedLegs(t, wakeup); n != 1 {
+		t.Fatalf("queued legs after the recovery = %d, want the one replacement", n)
 	}
 }

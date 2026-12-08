@@ -6355,6 +6355,15 @@ func (h *Handler) CancelTask(w http.ResponseWriter, r *http.Request) {
 		existing.ID,
 		h.taskCancellationActor(r.Context(), actorType, actorID),
 	)
+	if errors.Is(err, service.ErrWakeLegUnrecoverable) {
+		// Refused on purpose: this run is the card's only wake and its trigger is
+		// gone, so stopping it would silently orphan the card. The row stays queued
+		// and the message names what the caller does instead.
+		slog.Info("cancel task refused: wake leg has no trigger to recover",
+			"task_id", taskID, "issue_id", uuidToString(issue.ID))
+		writeErrorCode(w, http.StatusConflict, "wake_leg_unrecoverable", err.Error())
+		return
+	}
 	if err != nil {
 		slog.Warn("cancel task failed", "task_id", taskID, "error", err)
 		writeError(w, http.StatusBadRequest, err.Error())

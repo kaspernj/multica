@@ -562,12 +562,20 @@ func (q *Queries) CreateWakeupTask(ctx context.Context, arg CreateWakeupTaskPara
 const deleteExpiredWakeupReceipts = `-- name: DeleteExpiredWakeupReceipts :execrows
 WITH batch AS MATERIALIZED (
  SELECT expired.id FROM issue_wakeup_receipt expired WHERE expired.processed_at < $1
+  AND NOT EXISTS (SELECT 1 FROM agent_task_queue t WHERE t.id=expired.task_id
+    AND t.dispatched_at IS NULL AND t.started_at IS NULL AND t.status IN ('queued','deferred'))
  ORDER BY expired.processed_at,expired.id LIMIT 1000 FOR UPDATE SKIP LOCKED
 )
 DELETE FROM issue_wakeup_receipt r USING batch WHERE r.id=batch.id
 `
 
 // Pending inputs are never expired. Bound work and avoid waiting on dispatch.
+// A processed input is also kept while the run that consumed it can still be
+// stopped before any daemon claims it: an explicit Stop of that run hands its
+// inputs back to the rule, so pruning them here would leave the Stop with nothing
+// to re-arm and the card with no wake. A row becomes expirable the moment its run
+// is claimed, started or terminal, so the exception costs only as much retention
+// as an unclaimed queued run lives for.
 // MATERIALIZED evaluates the batch once. As an IN subquery, a nested-loop plan
 // rescans it per outer row, skips the rows this DELETE already removed, and
 // slides the LIMIT window until every expired row is gone.
@@ -769,6 +777,40 @@ func (q *Queries) GetIssueWakeup(ctx context.Context, arg GetIssueWakeupParams) 
 		&i.ReviewWatch,
 	)
 	return i, err
+}
+
+const hasUndeliveredWakeForRearm = `-- name: HasUndeliveredWakeForRearm :one
+SELECT (
+ EXISTS (SELECT 1 FROM issue_wakeup_receipt r WHERE r.wakeup_id= $1 AND r.processed_at IS NULL)
+ OR EXISTS (SELECT 1 FROM agent_task_queue t WHERE t.issue_id= $2 AND t.agent_id= $3
+   AND t.id <> $4 AND t.status IN ('queued','deferred')
+   AND t.dispatched_at IS NULL AND t.started_at IS NULL)
+)::bool AS live
+`
+
+type HasUndeliveredWakeForRearmParams struct {
+	WakeupID     pgtype.UUID `json:"wakeup_id"`
+	IssueID      pgtype.UUID `json:"issue_id"`
+	AgentID      pgtype.UUID `json:"agent_id"`
+	ExceptTaskID pgtype.UUID `json:"except_task_id"`
+}
+
+// Asked when a Stop finds none of the cancelled run's own inputs left: does this
+// card still hold that wake somewhere else? An input nobody has claimed yet, or
+// another run for the same agent on the same issue no daemon has reached — the
+// shape the platform's own join merges a firing into — both keep the card owned.
+// With neither, refusing the cancellation is all that stands between this Stop and
+// the silent orphan it exists to prevent.
+func (q *Queries) HasUndeliveredWakeForRearm(ctx context.Context, arg HasUndeliveredWakeForRearmParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasUndeliveredWakeForRearm,
+		arg.WakeupID,
+		arg.IssueID,
+		arg.AgentID,
+		arg.ExceptTaskID,
+	)
+	var live bool
+	err := row.Scan(&live)
+	return live, err
 }
 
 const listDueWakeups = `-- name: ListDueWakeups :many

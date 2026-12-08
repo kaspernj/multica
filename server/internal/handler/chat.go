@@ -1983,6 +1983,12 @@ func (h *Handler) CancelTaskByUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
+	if errors.Is(err, service.ErrWakeLegUnrecoverable) {
+		// The run stays queued: stopping it here would end the card's only wake,
+		// which is the state this refusal exists to prevent.
+		writeErrorCode(w, http.StatusConflict, "wake_leg_unrecoverable", err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

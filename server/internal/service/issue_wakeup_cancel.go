@@ -73,6 +73,38 @@ func lockWakeLegForRearm(ctx context.Context, q *db.Queries, taskID pgtype.UUID)
 	return &w, nil
 }
 
+// ErrWakeLegUnrecoverable reports an explicit Stop that would leave a card with
+// neither a wake run nor a trigger: the run is still unclaimed, but the firing it
+// was built from is no longer anywhere the rule could deliver it, and nothing else
+// holds that wake. The cancellation is refused so the stoppable run stays queued.
+// The caller then has two real moves: wake the rule again ("multica issue wakeup
+// trigger") and stop the run, or turn the wakeup off first, which is how a wake is
+// ended on purpose and stays final either way.
+var ErrWakeLegUnrecoverable = errors.New("wake leg has no trigger left to recover")
+
+// wakeLegLost answers a Stop that found none of the cancelled run's inputs left to
+// hand back. Losing them is harmless while the wake survives without them, and is
+// exactly the orphan this path exists to prevent when it does not.
+func wakeLegLost(ctx context.Context, q *db.Queries, w *db.IssueWakeup, cancelled db.AgentTaskQueue, spentByThisRun bool) error {
+	// A scheduled rule re-arms from its own clock, so this firing was not the wake.
+	// A one-time rule has no clock to fall back on, and an event rule only has the
+	// events still to come — which a card with no live run does not generate.
+	if !spentByThisRun && w.Kind != "event" && w.Enabled && w.NextFireAt.Valid {
+		return nil
+	}
+	live, err := q.HasUndeliveredWakeForRearm(ctx, db.HasUndeliveredWakeForRearmParams{
+		WakeupID: w.ID, IssueID: w.IssueID, AgentID: w.AgentID, ExceptTaskID: cancelled.ID,
+	})
+	if err != nil {
+		return fmt.Errorf("check the wakeup of the cancelled run: %w", err)
+	}
+	if live {
+		return nil
+	}
+	return fmt.Errorf("%w: wakeup %s on issue %s holds no unclaimed input and no other queued run — wake it again before stopping this run, or turn the wakeup off to end the wake",
+		ErrWakeLegUnrecoverable, util.UUIDToString(w.ID), util.UUIDToString(cancelled.IssueID))
+}
+
 // rearmCancelledWakeLeg returns the cancelled run's inputs to the rule that
 // started them, and is called only with that rule already locked and the run
 // already cancelled in the same transaction.
@@ -86,9 +118,12 @@ func lockWakeLegForRearm(ctx context.Context, q *db.Queries, taskID pgtype.UUID)
 // A one-time rule needs one more thing: starting a run is its single delivery, so
 // its own guard drops any input that comes back. When that delivery was the run
 // being cancelled, the delivery never happened, so the rule is spent by this row
-// and is revived with it. Inputs are only ever released when the rule can still
-// deliver them, so no cancellation can report a successful Stop that left the
-// card with neither a run nor a pending trigger.
+// and is revived with it.
+//
+// Inputs are only released when the rule can still deliver them, and a Stop that
+// finds nothing left to release is refused unless the wake is held elsewhere, so no
+// cancellation can report a successful Stop that left the card with neither a run
+// nor a pending trigger.
 func rearmCancelledWakeLeg(ctx context.Context, q *db.Queries, w *db.IssueWakeup, cancelled db.AgentTaskQueue) (int64, error) {
 	if w == nil || cancelled.DispatchedAt.Valid || cancelled.StartedAt.Valid {
 		return 0, nil
@@ -109,7 +144,7 @@ func rearmCancelledWakeLeg(ctx context.Context, q *db.Queries, w *db.IssueWakeup
 		return 0, fmt.Errorf("return the cancelled run's inputs to its wakeup: %w", err)
 	}
 	if inputs == 0 {
-		return 0, nil
+		return 0, wakeLegLost(ctx, q, w, cancelled, spentByThisRun)
 	}
 	if spentByThisRun {
 		revived, err := q.RearmSpentOnceWakeup(ctx, db.RearmSpentOnceWakeupParams{ID: w.ID, TaskID: cancelled.ID})

@@ -120,7 +120,7 @@ To see every wakeup in the workspace, open **Autopilot** and switch to the **Iss
 
 ## Stopping a run that came from a wakeup [#cancel-a-wake-run]
 
-`multica issue cancel-task`, the **Stop** action in the [execution log](/tasks), and a cleanup pass that stops several runs at once all end a run the same way. What happens to the wakeup depends on how far that run had got:
+`multica issue cancel-task` and the **Stop** action in the [execution log](/tasks) end a run the same way, so a cleanup pass that stops runs one at a time recovers each wake as it goes. What happens to the wakeup depends on how far that run had got:
 
 | The cancelled run | What the rule does |
 |---|---|
@@ -129,10 +129,15 @@ To see every wakeup in the workspace, open **Autopilot** and switch to the **Iss
 | Already claimed or running | The cancellation is final. The instructions reached the agent, so the rule does not resend them. |
 | Withdrawn because the issue was handed to another handler | The cancellation is final on purpose, in either rule mode: the hand-off ended that promise. |
 | Belongs to a turned-off, deleted or paused rule, or an issue that is done or cancelled | Nothing is re-armed. Turning a rule off still ends it, and a Stop cannot restart a chain the runaway guards paused. |
+| Still queued, but its trigger is already gone | The Stop is refused with `wake_leg_unrecoverable` and the run stays queued, so the card never loses its wake silently. |
 
 The trigger goes back in the same database transaction that cancels the run, so a Stop that cannot reach its rule does not happen at all: the run stays queued, the cancel returns an error, and retrying it needs no manual trigger and no new event. There is no state where a run is cancelled and its trigger is lost.
 
-Only an explicit Stop recovers the trigger. Every automatic withdrawal stays final — **Turn off**, **Delete**, the issue reaching done or cancelled, and a workflow hand-off — because in each of those someone ended that wake on purpose. A one-time rule revived by a Stop still delivers one run at a time: each Stop replaces exactly the run you stopped, it does not turn the rule into a repeating one. Repeating rules keep their own guards: a rule whose runs keep being stopped still pauses at its maximum number of triggers, or when it fires more than 12 times in an hour.
+A run can sit unclaimed for a week before anyone stops it, and the trigger it consumed is exactly what its Stop gives back — so the seven-day cleanup of wakeup evidence keeps that trigger while the run is still stoppable. It expires on schedule once a machine has claimed the run or the run itself has ended, so the exception does not accumulate.
+
+If the trigger is already gone when the Stop arrives — deleted, or pruned by a server from before this rule existed — the Stop refuses rather than reporting a cancellation that would orphan the card. Then you have two moves: **wake it now** (`multica issue wakeup trigger <card>`), after which stopping the run works and leaves the replacement waiting; or turn the wakeup off first, which is how a wake is ended on purpose and stays final either way. A Stop is never refused while the wake is held elsewhere — on a rule's own schedule, as a trigger still waiting to be delivered, or in another unclaimed run for the same agent on the same issue.
+
+Only an explicit Stop recovers the trigger. Every automatic withdrawal stays final — **Turn off**, **Delete**, the issue reaching done or cancelled, and a workflow hand-off — because in each of those someone ended that wake on purpose. The agent-level **Cancel all** control is final for the same reason: it stops that agent's whole queue rather than one run anyone asked about, so nothing is requeued behind your back. On a rule you left turned on, its next event or schedule still wakes the card. A one-time rule revived by a Stop still delivers one run at a time: each Stop replaces exactly the run you stopped, it does not turn the rule into a repeating one. Repeating rules keep their own guards: a rule whose runs keep being stopped still pauses at its maximum number of triggers, or when it fires more than 12 times in an hour.
 
 A cleanup pass that removes what look like duplicate wake runs has to identify a duplicate by more than "this card has two runs". A run is a duplicate only when a **second queued** run exists for the same issue and agent — in SQL, over runs that are still unclaimed:
 
