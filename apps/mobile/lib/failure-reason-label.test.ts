@@ -33,8 +33,11 @@ describe("failureReasonKey", () => {
     "resolves %s for chat and run diagnostics in every locale",
     (reason) => {
       const key = failureReasonKey(reason);
-      expect(getRunDiagnostics({ status: "failed", failure_reason: reason }))
-        .toEqual({ reasonKey: key, error: null });
+      expect(getRunDiagnostics({
+        status: "failed",
+        failure_reason: reason,
+        error: null,
+      })).toEqual({ reasonKey: key, error: null });
 
       const bundles = { en: chatEn, "zh-Hans": chatZhHans, "zh-Hant": chatZhHant };
       for (const [locale, bundle] of Object.entries(bundles)) {
