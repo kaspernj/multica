@@ -76,6 +76,7 @@ When the issue's assignee is an agent, members' comments already trigger it. A "
 - When a regular check finds nothing that needs a reply, the agent can end with a **silent check**: no comment, only a note in the issue timeline and in the rule's trigger history. Consecutive silent checks collapse into one timeline entry.
 - An agent's own comments and its own changes to the issue never wake it.
 - If the same agent already has a run waiting to start on the issue, the wakeup joins that run instead of starting another one.
+- Stopping a run that came from a wakeup before any machine claims it hands the trigger back to the rule, which delivers it again on its next pass. See [Stopping a run that came from a wakeup](#cancel-a-wake-run).
 - While a wakeup is waiting, the issue header shows what the issue is waiting for, such as "Ops helper: Waiting for a reply". Click it to jump to the Wakeups section.
 
 ## Workflow steps on continued work [#workflow-steps]
@@ -116,6 +117,28 @@ To see every wakeup in the workspace, open **Autopilot** and switch to the **Iss
 - A waiting rule that reaches its **Wait up to** limit does what its **Then** setting says; a regular check stops at its end date.
 - A repeating rule pauses once it reaches its maximum number of triggers. Waiting rules are also paused when they trigger each other with other wakeups (the trigger chain passes through the rule a third time with no person in between), or when they fire more than 12 times in an hour. A paused rule stays off until someone turns it back on, and its count starts over.
 - An issue can have at most 32 wakeups turned on, and a workspace at most 1,000.
+
+## Stopping a run that came from a wakeup [#cancel-a-wake-run]
+
+`multica issue cancel-task`, the **Stop** action in the [execution log](/tasks), and a cleanup pass that stops several runs at once all end a run the same way. What happens to the wakeup depends on how far that run had got:
+
+| The cancelled run | What the rule does |
+|---|---|
+| Still queued — no machine had claimed it | Its trigger returns to the rule, which delivers it again on the next scheduler pass (within about 30 seconds). The issue keeps the agent it was waiting for instead of losing it. |
+| Queued, and another run for the same agent is also waiting on the issue | The returned trigger joins that waiting run rather than starting a second one, so a duplicate removal loses nothing. |
+| Already claimed or running | The cancellation is final. The instructions reached the agent, so the rule does not resend them. |
+| Withdrawn because the issue was handed to another handler | The cancellation is final on purpose: the hand-off ended that promise. |
+| Belongs to a turned-off or deleted rule, or an issue that is done or cancelled | Nothing is re-armed. Turning a rule off still ends it. |
+
+A one-time rule counts the run it started as its single delivery, so cancelling that run does not bring it back. Use **Wake now**, or enable the rule again, to recover a one-time wake whose run you stopped too early. Repeating rules keep their own guards: a rule whose runs keep being stopped still pauses at its maximum number of triggers, or when it fires more than 12 times in an hour.
+
+A cleanup pass that removes what look like duplicate wake runs has to identify a duplicate by more than "this card has two runs". A run is a duplicate only when a **second queued** run exists for the same issue and agent — in SQL, over runs that are still unclaimed:
+
+```sql
+row_number() OVER (PARTITION BY issue_id, agent_id ORDER BY created_at) > 1
+```
+
+Cancelling the only queued run of an (issue, agent) pair is a different act from cancelling a duplicate: before this re-arm existed, it left the card with no live run and no event that could recover it, and every such card had to be woken by hand with `multica issue wakeup trigger`. Stopping an agent's run because the card moved on is still what a workflow hand-off does for you.
 
 ## Wake the parent when sub-issues finish [#child-done]
 
