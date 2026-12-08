@@ -2982,10 +2982,12 @@ type CancelTaskOptions struct {
 	// delegated-failure recovery signal planned into the task; automatic
 	// cancellations must leave that signal replayable.
 	UserInitiated bool
-	// RearmWakeupLeg hands a cancelled run that never reached a daemon back to
-	// the wakeup rule that started it, so stopping the run cannot quietly orphan
-	// the card. Only a caller that stops one run someone asked for sets it: a
-	// workflow that withdraws a whole hand-off has to keep its promise void.
+	// RearmWakeupLeg makes an explicit Stop return the run's wake inputs to the
+	// wakeup rule that started them, in the same transaction that cancels the run
+	// and only while that run never reached a daemon. Stopping the run therefore
+	// cannot quietly orphan the card's claim on its agent. Only a caller that stops
+	// one run someone asked for sets it: a workflow that withdraws a whole hand-off
+	// has to keep its promise void.
 	RearmWakeupLeg bool
 }
 
@@ -3084,6 +3086,7 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 		task                 db.AgentTaskQueue
 		cancelledChatMessage *CancelledChatMessageResult
 		queuedChat           []db.AgentTaskQueue
+		rearmed              int64
 		err                  error
 	)
 	if opts.QueuedOnly {
@@ -3116,6 +3119,17 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 		// other connection while the pointer still names the previous turn's
 		// session, and a queued follow-up can resume that older session.
 		err = s.runInTx(ctx, func(qtx *db.Queries) error {
+			// A wake leg's rule is locked here, ahead of the task row, because
+			// dispatch reaches agent_task_queue only from behind the same rule
+			// row; locking it after the cancel would cross the two orders.
+			var wakeLeg *db.IssueWakeup
+			if opts.RearmWakeupLeg {
+				w, err := lockWakeLegForRearm(ctx, qtx, taskID)
+				if err != nil {
+					return err
+				}
+				wakeLeg = w
+			}
 			if err := lockChatSessionForTaskWrite(ctx, qtx, taskID); err != nil {
 				return err
 			}
@@ -3143,6 +3157,17 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 				return err
 			}
 			task = cancelled
+			// The recovery commits with the cancellation or not at all, the same
+			// invariant settleTerminalTaskState carries: a wake leg whose inputs
+			// could not be returned leaves the run queued instead of reporting a
+			// Stop that silently orphaned the card.
+			if opts.RearmWakeupLeg {
+				inputs, err := rearmCancelledWakeLeg(ctx, qtx, wakeLeg, cancelled)
+				if err != nil {
+					return err
+				}
+				rearmed = inputs
+			}
 			if err := qtx.MarkPiTaskProcessCleanupPending(ctx, task.ID); err != nil {
 				return fmt.Errorf("mark cancelled runtime cleanup pending: %w", err)
 			}
@@ -3174,8 +3199,11 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 
 	slog.Info("task cancelled", "task_id", util.UUIDToString(task.ID), "issue_id", util.UUIDToString(task.IssueID))
 	s.captureTaskCancelled(ctx, task)
-	if opts.RearmWakeupLeg {
-		s.rearmCancelledWakeupLeg(ctx, task)
+	if rearmed > 0 {
+		slog.Info("cancel task: wakeup re-armed for the cancelled run",
+			"task_id", util.UUIDToString(task.ID),
+			"issue_id", util.UUIDToString(task.IssueID),
+			"inputs", rearmed)
 	}
 	s.publishRequeuedChatTasks(ctx, queuedChat)
 	if !opts.QueuedOnly {

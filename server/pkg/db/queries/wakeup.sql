@@ -321,6 +321,23 @@ UPDATE issue_wakeup_receipt SET task_id= @task_id WHERE id=ANY(@ids::uuid[]) AND
 -- name: ReleaseWakeupReceipts :exec
 UPDATE issue_wakeup_receipt SET task_id=NULL WHERE id=ANY(@ids::uuid[]) AND processed_at IS NULL;
 
+-- name: RearmCancelledWakeupReceipts :execrows
+-- An explicit Stop of a run no daemon ever claimed returns the firing it was
+-- built from. Dispatch consumed these inputs when it created the run, so without
+-- this the cancellation would end the card's wake as well, with no event left to
+-- recover it. Runs inside the cancellation transaction under the rule lock.
+UPDATE issue_wakeup_receipt SET processed_at=NULL, task_id=NULL
+WHERE wakeup_id= @wakeup_id AND task_id= @task_id AND processed_at IS NOT NULL;
+
+-- name: RearmSpentOnceWakeup :execrows
+-- Starting a run is a one-time rule's single delivery, so its guard drops any
+-- input that comes back. When that delivery was the run just cancelled, nothing
+-- was ever delivered: the rule is revived only if this very run spent it and
+-- nobody turned the rule off or paused it since.
+UPDATE issue_wakeup SET enabled=true, last_task_id=NULL, updated_at=clock_timestamp()
+WHERE id= @id AND mode='once' AND last_task_id= @task_id
+  AND disabled_at IS NULL AND paused_reason IS NULL;
+
 -- name: SetClaimedTaskContext :one
 -- Only the claim being answered may change its task's context.
 UPDATE agent_task_queue SET context= @context::jsonb

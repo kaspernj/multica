@@ -1738,6 +1738,51 @@ func (q *Queries) PauseIssueWakeup(ctx context.Context, arg PauseIssueWakeupPara
 	return err
 }
 
+const rearmCancelledWakeupReceipts = `-- name: RearmCancelledWakeupReceipts :execrows
+UPDATE issue_wakeup_receipt SET processed_at=NULL, task_id=NULL
+WHERE wakeup_id= $1 AND task_id= $2 AND processed_at IS NOT NULL
+`
+
+type RearmCancelledWakeupReceiptsParams struct {
+	WakeupID pgtype.UUID `json:"wakeup_id"`
+	TaskID   pgtype.UUID `json:"task_id"`
+}
+
+// An explicit Stop of a run no daemon ever claimed returns the firing it was
+// built from. Dispatch consumed these inputs when it created the run, so without
+// this the cancellation would end the card's wake as well, with no event left to
+// recover it. Runs inside the cancellation transaction under the rule lock.
+func (q *Queries) RearmCancelledWakeupReceipts(ctx context.Context, arg RearmCancelledWakeupReceiptsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, rearmCancelledWakeupReceipts, arg.WakeupID, arg.TaskID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const rearmSpentOnceWakeup = `-- name: RearmSpentOnceWakeup :execrows
+UPDATE issue_wakeup SET enabled=true, last_task_id=NULL, updated_at=clock_timestamp()
+WHERE id= $1 AND mode='once' AND last_task_id= $2
+  AND disabled_at IS NULL AND paused_reason IS NULL
+`
+
+type RearmSpentOnceWakeupParams struct {
+	ID     pgtype.UUID `json:"id"`
+	TaskID pgtype.UUID `json:"task_id"`
+}
+
+// Starting a run is a one-time rule's single delivery, so its guard drops any
+// input that comes back. When that delivery was the run just cancelled, nothing
+// was ever delivered: the rule is revived only if this very run spent it and
+// nobody turned the rule off or paused it since.
+func (q *Queries) RearmSpentOnceWakeup(ctx context.Context, arg RearmSpentOnceWakeupParams) (int64, error) {
+	result, err := q.db.Exec(ctx, rearmSpentOnceWakeup, arg.ID, arg.TaskID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const recordWakeupReceipt = `-- name: RecordWakeupReceipt :one
 INSERT INTO issue_wakeup_receipt(id,wakeup_id,revision,event_key,event_type,payload)
 VALUES($1,$2,$3,$4,$5,$6)
