@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { runFailureBadgeLabel } from "./run-failure-badge";
+import { runCancellationBadgeLabel, runFailureBadgeLabel } from "./run-failure-badge";
 
 describe("runFailureBadgeLabel", () => {
   it("names the reasons the backend classifies today", () => {
@@ -22,8 +22,9 @@ describe("runFailureBadgeLabel", () => {
   });
 
   it("badges the cancellations of runs that never started", () => {
-    // STOE-3004: both rows carry status `cancelled`, and the badge is the only
-    // place their reason is visible on a run row.
+    // STOE-3004: both arrive on a row whose status is already `cancelled`, so
+    // the run row reads them through runCancellationBadgeLabel instead — see
+    // components/issue/run-row.test.ts for that wiring.
     expect(runFailureBadgeLabel("issue_closed")).toBe("Issue closed");
     expect(runFailureBadgeLabel("superseded_by_newer_run")).toBe("Superseded");
   });
@@ -40,5 +41,26 @@ describe("runFailureBadgeLabel", () => {
     expect(runFailureBadgeLabel("some_future_reason")).toBeUndefined();
     expect(runFailureBadgeLabel(undefined)).toBeUndefined();
     expect(runFailureBadgeLabel("")).toBeUndefined();
+  });
+});
+
+describe("runCancellationBadgeLabel", () => {
+  it("answers only the reasons the cancelled-row allowlist carries", () => {
+    expect(runCancellationBadgeLabel("issue_closed")).toBe("Issue closed");
+    expect(runCancellationBadgeLabel("superseded_by_newer_run")).toBe("Superseded");
+    // Present in the failure map, but a cancelled row keeps its bare status
+    // word: badge copy there would only restate "Cancelled" in other words.
+    for (const reason of [
+      "manual",
+      "user_cancelled",
+      "cancelled",
+      "runtime_access_revoked",
+      "some_future_reason",
+    ]) {
+      expect(runCancellationBadgeLabel(reason), reason).toBeUndefined();
+    }
+    expect(runCancellationBadgeLabel(null)).toBeUndefined();
+    expect(runCancellationBadgeLabel(undefined)).toBeUndefined();
+    expect(runCancellationBadgeLabel("")).toBeUndefined();
   });
 });

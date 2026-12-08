@@ -62,3 +62,27 @@ export function runFailureBadgeLabel(
   if (!reason) return undefined;
   return FAILURE_REASON_BADGE[reason];
 }
+
+/**
+ * Reasons that arrive on a row whose status is already `cancelled` and still
+ * say something the status word does not: the platform retired work that never
+ * started, and this row is the only place that says which of the two reasons.
+ *
+ * Deliberately an allowlist rather than "anything in the map above" — every
+ * other cancelled row keeps the bare status word it showed before these reasons
+ * existed, including the coarse `manual` / `user_cancelled` history where a
+ * badge would only restate "Cancelled" in other words. Widening this set is a
+ * copy decision about the whole cancelled population, not a follow-on from
+ * STOE-3004.
+ */
+const CANCELLATION_BADGE_REASONS: ReadonlySet<string> = new Set([
+  "issue_closed",
+  "superseded_by_newer_run",
+]);
+
+export function runCancellationBadgeLabel(
+  reason: string | null | undefined,
+): string | undefined {
+  if (!reason || !CANCELLATION_BADGE_REASONS.has(reason)) return undefined;
+  return FAILURE_REASON_BADGE[reason];
+}
