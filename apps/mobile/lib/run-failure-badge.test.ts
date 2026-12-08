@@ -21,6 +21,13 @@ describe("runFailureBadgeLabel", () => {
     );
   });
 
+  it("badges the cancellations of runs that never started", () => {
+    // STOE-3004: both rows carry status `cancelled`, and the badge is the only
+    // place their reason is visible on a run row.
+    expect(runFailureBadgeLabel("issue_closed")).toBe("Issue closed");
+    expect(runFailureBadgeLabel("superseded_by_newer_run")).toBe("Superseded");
+  });
+
   it("keeps the pre-MUL-1949 coarse values readable", () => {
     expect(runFailureBadgeLabel("agent_error")).toBe("Agent error");
     expect(runFailureBadgeLabel("manual")).toBe("Manual");

@@ -26,6 +26,27 @@ describe("failureReasonKey", () => {
     expect(runFailureBadgeLabel("runtime_access_revoked")).toBe("Access revoked");
   });
 
+  it("explains a run the platform retired before it started", () => {
+    // STOE-3004: the two reasons STOE-3000 added. Unregistered they rendered
+    // the generic "Run failed" copy, which tells the person who just sent a
+    // message that something broke when nothing did.
+    expect(failureReasonKey("issue_closed")).toBe("failure_reason.issue_closed");
+    expect(failureReasonKey("superseded_by_newer_run")).toBe(
+      "failure_reason.superseded_by_newer_run",
+    );
+    expect(chatEn.failure_reason.issue_closed).toBe(
+      "The issue was closed, so this run never started.",
+    );
+    expect(chatEn.failure_reason.superseded_by_newer_run).toBe(
+      "A newer run on this issue already finished, so this one was skipped.",
+    );
+    expect(chatZh.failure_reason.issue_closed).not.toBe(
+      chatEn.failure_reason.issue_closed,
+    );
+    expect(runFailureBadgeLabel("issue_closed")).toBe("Issue closed");
+    expect(runFailureBadgeLabel("superseded_by_newer_run")).toBe("Superseded");
+  });
+
   it("falls back to a user-friendly unknown reason", () => {
     expect(failureReasonKey("not_known_yet")).toBe(
       "failure_reason.default",

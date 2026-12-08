@@ -37,6 +37,11 @@ describe("failureClassOf", () => {
     expect(failureClassOf("codex_semantic_inactivity")).toBe("timeout");
     expect(failureClassOf("runtime_recovery")).toBe("runtime");
     expect(failureClassOf("manual")).toBe("other");
+    // STOE-3004: the platform retiring a run that never started. Nothing
+    // broke and no configuration is missing, so these count with the other
+    // cancellations instead of inflating a class an operator would act on.
+    expect(failureClassOf("issue_closed")).toBe("other");
+    expect(failureClassOf("superseded_by_newer_run")).toBe("other");
   });
 
   it("files a reason from a newer backend under 'other' instead of dropping it", () => {

@@ -110,6 +110,8 @@
   "failure_reason": {
     "default": "Run failed",
     "queued_expired": "Expired in queue",
+    "issue_closed": "The issue was closed, so this run never started.",
+    "superseded_by_newer_run": "A newer run on this issue already finished, so this one was skipped.",
     "runtime_offline": "Daemon offline",
     "runtime_reconnect_timeout": "Daemon did not reconnect in time",
     "runtime_recovery": "Daemon restarted",
