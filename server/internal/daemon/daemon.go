@@ -523,6 +523,15 @@ type Daemon struct {
 	// Unowned directories remain untouched; warn once per path per daemon.
 	gcUnownedWarnings sync.Map
 
+	// gcTaskRootRefs snapshots the stable task-root index for the GC cycles in
+	// flight: record relative path -> the workspace/task identity the record
+	// froze. runGC refreshes it once per cycle, copy-on-write like
+	// agentsAvailable, so a GC decision can attribute a task dir whose owner
+	// marker is gone back to the task that claimed it (STOE-2366). A failed
+	// refresh keeps the previous snapshot; a missing one attributes nothing,
+	// which only ever narrows what gets reclaimed.
+	gcTaskRootRefs atomic.Pointer[map[string]execenv.TaskRootRef]
+
 	// agentsAvailable holds the current built-in agent CLI availability set —
 	// the same shape as cfg.Agents, which it supersedes as the read path.
 	//
