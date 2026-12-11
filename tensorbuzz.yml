@@ -1,0 +1,253 @@
+# TensorBuzz build config for kaspernj/multica.
+#
+# Mirrors the Linux-executable jobs of .github/workflows/ci.yml (the repo's own
+# CI definition) onto TensorBuzz lanes: the sqlc generated-SQL check, the race
+# Go backend suite with its isolated Postgres + Redis service fixtures, the
+# frontend build/typecheck/lint/test/quality surface, the script checks, and
+# the installer shell tests. The path filters mirror .github/ci-paths.json so
+# a lane runs on exactly the changes GitHub CI scopes it to.
+#
+# Lanes that need a non-Linux runner (macos-runtime, macos-processtree,
+# windows-execenv, the macOS/Windows installer arms) have no TensorBuzz
+# equivalent — TensorBuzz runs Linux containers — and remain GitHub Actions
+# jobs. The PR-only image-budget gate reads the PR description and is not
+# reproducible here either. End-to-end Playwright is not a PR gate in
+# ci.yml, so no lane declares it.
+#
+# The base image ships Ubuntu 24.04 with Node 24, corepack, git, make, gcc and
+# curl; the build user has passwordless sudo. Go is installed per lane from the
+# pinned release tarball, matching the CI toolchain floor (go.mod: go 1.26.9,
+# CI: ~1.27.4).
+
+before_install: &go_toolchain_install
+  - curl -fsSL -o /tmp/go1.27.4.linux-amd64.tar.gz https://go.dev/dl/go1.27.4.linux-amd64.tar.gz
+  - echo "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  /tmp/go1.27.4.linux-amd64.tar.gz" | sha256sum -c -
+  - sudo tar -C /usr/local -xzf /tmp/go1.27.4.linux-amd64.tar.gz
+  - rm /tmp/go1.27.4.linux-amd64.tar.gz
+  - go version
+
+builds:
+  sqlc:
+    name: "sqlc generated SQL check"
+    build_container_timeout: 3600
+    # .github/ci-paths.json: sqlc
+    paths:
+      - server/pkg/db/queries/**
+      - server/pkg/db/generated/**
+      - server/ee/**
+      - server/migrations/**
+      - server/sqlc.yaml
+      - Makefile
+      - .github/workflows/ci.yml
+      - .github/ci-paths.json
+      - scripts/ci-scope.mjs
+      - scripts/ci-scope.test.mjs
+    before_install: *go_toolchain_install
+    script:
+      - make sqlc
+      - git diff --exit-code -- server/pkg/db/generated server/ee
+      - >-
+        untracked="$(git ls-files --others --exclude-standard -- server/pkg/db/generated server/ee)";
+        if [ -n "$untracked" ]; then
+        printf 'Untracked generated SQL files:\n%s\n' "$untracked";
+        exit 1;
+        fi
+
+  backend:
+    name: "Backend tests"
+    build_container_timeout: 7200
+    mem_limit: 8192m
+    # .github/ci-paths.json: backend (the race build, the oss build, the
+    # agentintegration vet, migrations, the wrapper test, both Go test halves,
+    # the darwin cross vet, and govulncheck are all backend-tests /
+    # backend-agent-tests / go-vulnerability-scan / backend-darwin-vet jobs).
+    paths:
+      - server/**
+      - packages/core/runtimes/cli-version.ts
+      - packages/core/types/inbox.ts
+      - .multica/environments.toml
+      - examples/plugins/**
+      - .env.example
+      - docker-compose.selfhost.yml
+      - scripts/agent-cli-command-names.txt
+      - scripts/go-test-with-agent-cli-guard.sh
+      - scripts/test-go.sh
+      - scripts/test-go.test.sh
+      - Makefile
+      - .github/workflows/ci.yml
+      - .github/ci-paths.json
+      - scripts/ci-scope.mjs
+      - scripts/ci-scope.test.mjs
+    # The same isolated fixtures GitHub CI gives the backend job.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        mem_limit: 2048m
+        environment:
+          POSTGRES_DB: multica
+          POSTGRES_USER: multica
+          POSTGRES_PASSWORD: multica
+        healthcheck:
+          test: pg_isready -U multica -d multica
+          interval: 5s
+          timeout: 5s
+          retries: 20
+      redis:
+        image: redis:7-alpine
+        mem_limit: 512m
+        healthcheck:
+          test: redis-cli ping
+          interval: 5s
+          timeout: 5s
+          retries: 10
+    environment:
+      DATABASE_URL: postgres://multica:multica@postgres:5432/multica?sslmode=disable
+      # REDIS_TEST_URL, not REDIS_URL: the tests talk to this Redis directly
+      # so they run alongside the Postgres-backed suite (ci.yml backend job).
+      REDIS_TEST_URL: redis://redis:6379/1
+      # CI always executes the tests it reports; a cached "ok" from an
+      # untouched package must not mask a real failure (ci.yml).
+      GOFLAGS: -count=1
+    before_install: *go_toolchain_install
+    script:
+      - cd server && go build -race ./...
+      - cd server && go build -race -tags oss ./cmd/...
+      - cd server && go vet -race -tags agentintegration ./...
+      - cd server && go run ./cmd/migrate up
+      - bash scripts/test-go.test.sh
+      - bash scripts/test-go.sh --race --only regular
+      - bash scripts/test-go.sh --race --only agent
+      - cd server && GOOS=darwin GOARCH=arm64 go vet ./...
+      - cd server && go tool govulncheck ./...
+
+  frontend:
+    name: "Frontend build, typecheck, lint and tests"
+    build_container_timeout: 7200
+    mem_limit: 8192m
+    # .github/ci-paths.json: frontend plus docs (the docs-test job's scope).
+    paths:
+      - .github/actions/frontend-quality/**
+      - apps/web/**
+      - apps/desktop/**
+      - packages/**
+      - server/internal/handler/testdata/quick_action_bodies.json
+      - package.json
+      - .npmrc
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - patches/**
+      - turbo.json
+      - .github/workflows/ci.yml
+      - .github/ci-paths.json
+      - scripts/ci-scope.mjs
+      - scripts/ci-scope.test.mjs
+      - apps/docs/**
+      - server/pkg/taskfailure/failure.go
+    environment:
+      # Pin turbo's filesystem cache somewhere durable (ci.yml frontend jobs).
+      TURBO_CACHE_DIR: .turbo/cache
+    dependency_roots:
+      - path: .
+        package_manager: pnpm
+    script:
+      # Mobile lives in the separate mobile-verify workflow, so the filters
+      # keep it out of this lane exactly as ci.yml does.
+      - pnpm exec turbo build typecheck lint --filter='!@multica/docs' --filter='!@multica/mobile'
+      - pnpm exec turbo test --filter='!@multica/docs' --filter='!@multica/mobile' --filter='!@multica/views'
+      - pnpm exec turbo test --filter='@multica/views' -- --shard=1/2
+      - pnpm exec turbo test --filter='@multica/views' -- --shard=2/2
+      # The docs site's Vitest suite (ci.yml docs-test job).
+      - pnpm --filter @multica/docs test
+      # The frontend-quality composite action, same entry points (ci.yml
+      # frontend-build step and frontend-quality job).
+      - pnpm test:scripts
+      - node scripts/check-ui-wildcard-exports.mjs
+      - node scripts/check-ui-radius-tokens.mjs
+      - node scripts/check-dependency-catalog.mjs
+      - pnpm knip
+
+  scripts:
+    name: "Script checks"
+    build_container_timeout: 3600
+    # .github/ci-paths.json: scripts (the script-checks job). Helm is not in
+    # the base image, so the lane installs the pinned release binary.
+    paths:
+      - .goreleaser.yml
+      - .github/workflows/release.yml
+      - .github/workflows/promote-release.yml
+      - scripts/promote-release.mjs
+      - scripts/promote-release.test.mjs
+      - scripts/generate-attachment-text-preview.mjs
+      - scripts/generate-reserved-slugs.mjs
+      - scripts/selfhost-config.test.sh
+      - scripts/drop-database.sh
+      - scripts/remove-worktree.sh
+      - scripts/worktree-db.test.sh
+      - scripts/dev-env.sh
+      - scripts/dev-env.test.sh
+      - scripts/agent-environment.sh
+      - scripts/agent-environment.test.sh
+      - .multica/environments.toml
+      - scripts/perf-compare.mjs
+      - scripts/perf-compare.test.sh
+      - scripts/selfhost-wait.sh
+      - scripts/install.sh
+      - scripts/install.ps1
+      - scripts/check.sh
+      - scripts/check.test.sh
+      - scripts/dev.sh
+      - scripts/local-env.sh
+      - scripts/init-worktree-env.sh
+      - scripts/helm-config.test.sh
+      - scripts/entrypoint.test.sh
+      - scripts/makefile-build.test.sh
+      - deploy/helm/**
+      - docker/entrypoint.sh
+      - .env.example
+      - docker-compose.selfhost.yml
+      - docker-compose.selfhost.build.yml
+      - Makefile
+      - server/internal/handler/attachment_text_preview.json
+      - server/internal/handler/reserved_slugs.json
+      - packages/views/editor/utils/text-preview-whitelist.generated.ts
+      - packages/core/paths/reserved-slugs.ts
+      - server/cmd/server/router.go
+      - .github/workflows/ci.yml
+      - .github/ci-paths.json
+      - scripts/ci-scope.mjs
+      - scripts/ci-scope.test.mjs
+    script:
+      # Path selection must be proven before it skips anything (ci.yml changes job).
+      - node --test scripts/ci-scope.test.mjs
+      - bash scripts/selfhost-config.test.sh
+      - bash scripts/check.test.sh
+      - bash scripts/worktree-db.test.sh
+      - bash scripts/dev-env.test.sh
+      - bash scripts/agent-environment.test.sh
+      - bash scripts/perf-compare.test.sh
+      - node scripts/generate-reserved-slugs.mjs && git diff --exit-code -- packages/core/paths/reserved-slugs.ts
+      - node scripts/generate-attachment-text-preview.mjs && git diff --exit-code -- packages/views/editor/utils/text-preview-whitelist.generated.ts
+      - curl -fsSL -o /tmp/helm.tar.gz https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz && sudo tar -C /usr/local --strip-components=1 -xzf /tmp/helm.tar.gz linux-amd64/helm && rm /tmp/helm.tar.gz && helm version
+      - bash scripts/helm-config.test.sh
+      - bash scripts/entrypoint.test.sh
+      - bash scripts/makefile-build.test.sh
+
+  installer:
+    name: "Installer shell tests"
+    build_container_timeout: 1800
+    # .github/ci-paths.json: installer (the ubuntu arm of the installer job;
+    # the macOS/Windows arms need non-Linux runners).
+    paths:
+      - scripts/install.sh
+      - scripts/install.test.sh
+      - scripts/install.ps1
+      - scripts/install.ps1.test.ps1
+      - .env.example
+      - docker-compose.selfhost.yml
+      - docker-compose.selfhost.build.yml
+      - .github/workflows/ci.yml
+      - .github/ci-paths.json
+      - scripts/ci-scope.mjs
+      - scripts/ci-scope.test.mjs
+    script:
+      - bash scripts/install.test.sh
