@@ -154,22 +154,27 @@ builds:
     dependency_roots:
       - path: .
         package_manager: pnpm
+    # The base image ships Node with corepack but no pnpm binary, and
+    # `corepack enable` cannot install global shims for the non-root build
+    # user. Every pnpm invocation therefore goes through `corepack pnpm`,
+    # which resolves the repository's pinned packageManager — the same
+    # contract TensorBuzz's managed dependency install already uses.
     script:
       # Mobile lives in the separate mobile-verify workflow, so the filters
       # keep it out of this lane exactly as ci.yml does.
-      - pnpm exec turbo build typecheck lint --filter='!@multica/docs' --filter='!@multica/mobile'
-      - pnpm exec turbo test --filter='!@multica/docs' --filter='!@multica/mobile' --filter='!@multica/views'
-      - pnpm exec turbo test --filter='@multica/views' -- --shard=1/2
-      - pnpm exec turbo test --filter='@multica/views' -- --shard=2/2
+      - corepack pnpm exec turbo build typecheck lint --filter='!@multica/docs' --filter='!@multica/mobile'
+      - corepack pnpm exec turbo test --filter='!@multica/docs' --filter='!@multica/mobile' --filter='!@multica/views'
+      - corepack pnpm exec turbo test --filter='@multica/views' -- --shard=1/2
+      - corepack pnpm exec turbo test --filter='@multica/views' -- --shard=2/2
       # The docs site's Vitest suite (ci.yml docs-test job).
-      - pnpm --filter @multica/docs test
+      - corepack pnpm --filter @multica/docs test
       # The frontend-quality composite action, same entry points (ci.yml
       # frontend-build step and frontend-quality job).
-      - pnpm test:scripts
+      - corepack pnpm test:scripts
       - node scripts/check-ui-wildcard-exports.mjs
       - node scripts/check-ui-radius-tokens.mjs
       - node scripts/check-dependency-catalog.mjs
-      - pnpm knip
+      - corepack pnpm knip
 
   scripts:
     name: "Script checks"
@@ -227,9 +232,11 @@ builds:
       # selfhost-config.test.sh resolves the compose file with `docker compose
       # config` — a client-side operation the GitHub runner has for free, but
       # the base image ships no Docker CLI. Install the CLI and the Compose
-      # plugin; `config` needs no daemon.
+      # plugin; `config` needs no daemon. The plugin lands through /tmp and
+      # `sudo install` because the build user cannot write into the root-owned
+      # cli-plugins directory directly.
       - curl -fsSL -o /tmp/docker.tgz https://download.docker.com/linux/static/stable/x86_64/docker-28.5.1.tgz && sudo tar -C /usr/local/bin --strip-components=1 -xzf /tmp/docker.tgz docker/docker && rm /tmp/docker.tgz && docker --version
-      - sudo mkdir -p /usr/local/lib/docker/cli-plugins && curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-compose https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64 && sudo chmod +x /usr/local/lib/docker/cli-plugins/docker-compose && docker compose version
+      - curl -fsSL -o /tmp/docker-compose https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64 && sudo install -Dm 0755 /tmp/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose && rm /tmp/docker-compose && docker compose version
       - bash scripts/selfhost-config.test.sh
       - bash scripts/check.test.sh
       - bash scripts/worktree-db.test.sh
