@@ -855,6 +855,8 @@
     "cancelled_by_system": "시스템에서 취소함",
     "cancelled_by_actor": "{{name}}이(가) 취소함",
     "reasons": {
+      "cleanup_unconfirmed": "프로세스 정리가 확인되지 않았습니다. 작업을 수동으로 다시 실행하기 전에 백그라운드 프로세스를 확인하세요.",
+      "cleanup_blocked": "이전 실행의 프로세스 정리가 확인되지 않아 작업이 차단되었습니다. 작업을 수동으로 다시 실행하기 전에 백그라운드 프로세스를 확인하세요.",
       "queued_expired": "대기열에서 만료됨",
       "runtime_offline": "데몬 오프라인",
       "runtime_reconnect_timeout": "데몬이 제시간에 다시 연결되지 않음",

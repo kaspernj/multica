@@ -108,6 +108,8 @@
   "picker.title": "选择智能体",
   "no_response": "本轮已结束，智能体没有返回文字回复。",
   "failure_reason": {
+    "cleanup_unconfirmed": "尚未确认进程是否已清理。请先检查后台进程，再手动重新运行任务。",
+    "cleanup_blocked": "由于尚未确认先前运行的进程是否已清理，任务已被阻止。请先检查后台进程，再手动重新运行任务。",
     "default": "运行失败",
     "queued_expired": "排队已过期",
     "runtime_offline": "守护进程离线",

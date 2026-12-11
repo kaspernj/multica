@@ -855,6 +855,8 @@
     "cancelled_by_system": "システムによってキャンセルされました",
     "cancelled_by_actor": "{{name}} がキャンセル",
     "reasons": {
+      "cleanup_unconfirmed": "プロセスのクリーンアップが確認できていません。タスクを手動で再実行する前に、バックグラウンドプロセスを確認してください。",
+      "cleanup_blocked": "以前の実行のプロセスクリーンアップが確認できていないため、タスクがブロックされました。タスクを手動で再実行する前に、バックグラウンドプロセスを確認してください。",
       "queued_expired": "キュー内で期限切れになりました",
       "runtime_offline": "デーモンがオフライン",
       "runtime_reconnect_timeout": "デーモンが時間内に再接続しませんでした",

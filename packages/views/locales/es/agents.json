@@ -1003,6 +1003,8 @@
     "cancelled_by_system": "Cancelada por el sistema",
     "cancelled_by_actor": "Cancelada por {{name}}",
     "reasons": {
+      "cleanup_unconfirmed": "No se ha confirmado la limpieza de los procesos. Comprueba los procesos en segundo plano antes de volver a ejecutar la tarea manualmente.",
+      "cleanup_blocked": "La tarea se bloqueó porque no se ha confirmado la limpieza de los procesos de una ejecución anterior. Comprueba los procesos en segundo plano antes de volver a ejecutar la tarea manualmente.",
       "queued_expired": "Caducó en cola",
       "runtime_offline": "Daemon desconectado",
       "runtime_reconnect_timeout": "El daemon no se reconectó a tiempo",

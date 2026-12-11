@@ -996,6 +996,8 @@
     "cancelled_by_system": "已由系统取消",
     "cancelled_by_actor": "已由 {{name}} 取消",
     "reasons": {
+      "cleanup_unconfirmed": "尚未确认进程是否已清理。请先检查后台进程，再手动重新运行任务。",
+      "cleanup_blocked": "由于尚未确认先前运行的进程是否已清理，任务已被阻止。请先检查后台进程，再手动重新运行任务。",
       "queued_expired": "排队已过期",
       "runtime_offline": "守护进程离线",
       "runtime_reconnect_timeout": "守护进程未及时重新连接",

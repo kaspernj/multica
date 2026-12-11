@@ -237,6 +237,17 @@ describe("failureReasonLabel", () => {
 });
 
 describe("run outcome", () => {
+  it.each(["cleanup_unconfirmed", "cleanup_blocked"] as const)(
+    "localizes the failed run outcome for %s in every locale",
+    (reason) => {
+      for (const locale of Object.keys(AGENT_RESOURCES) as SupportedLocale[]) {
+        const expected = AGENT_RESOURCES[locale].task_failure.reasons[reason];
+        expect(runOutcomeLabel({ status: "failed", failure_reason: reason }, fixedT(locale)))
+          .toBe(expected);
+      }
+    },
+  );
+
   it("reads a failed row with a cancellation reason as cancelled", () => {
     expect(isCancelledOutcome({ status: "failed", failure_reason: "cancelled" })).toBe(true);
     expect(isCancelledOutcome({ status: "failed", failure_reason: "user_cancelled" })).toBe(true);
