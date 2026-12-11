@@ -110,6 +110,8 @@
   "failure_reason": {
     "default": "執行失敗",
     "queued_expired": "排隊已過期",
+    "issue_closed": "該任務已結束，此執行從未開始。",
+    "superseded_by_newer_run": "同一任務上更新的執行已經完成，此執行已跳過。",
     "runtime_offline": "守護程序離線",
     "runtime_reconnect_timeout": "守護程序未及時重新連線",
     "runtime_recovery": "守護程序已重啟",

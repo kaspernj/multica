@@ -1022,6 +1022,8 @@
     "cancelled_by_actor": "Cancelled by {{name}}",
     "reasons": {
       "queued_expired": "Expired in queue",
+      "issue_closed": "Cancelled when the issue closed",
+      "superseded_by_newer_run": "Superseded by a newer run",
       "runtime_offline": "Daemon offline",
       "runtime_reconnect_timeout": "Daemon did not reconnect in time",
       "runtime_recovery": "Daemon restarted",

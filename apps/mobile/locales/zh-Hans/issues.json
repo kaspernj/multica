@@ -271,6 +271,10 @@
       "completed": "运行成功",
       "failed": "运行失败",
       "cancelled": "已取消"
+    },
+    "failure_reason": {
+      "issue_closed": "任务已结束",
+      "superseded_by_newer_run": "已被更新的运行取代"
     }
   },
   "header_filter": "筛选",
