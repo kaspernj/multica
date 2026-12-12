@@ -1659,6 +1659,25 @@ type QuickAction struct {
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
 
+type RampwayCompletionBinding struct {
+	WorkspaceID        pgtype.UUID `json:"workspace_id"`
+	Scope              string      `json:"scope"`
+	RunID              pgtype.UUID `json:"run_id"`
+	Revision           string      `json:"revision"`
+	SourceTaskID       pgtype.UUID `json:"source_task_id"`
+	ContinuationTaskID pgtype.UUID `json:"continuation_task_id"`
+}
+
+type RampwayCompletionReceipt struct {
+	WorkspaceID pgtype.UUID        `json:"workspace_id"`
+	Scope       string             `json:"scope"`
+	EventID     pgtype.UUID        `json:"event_id"`
+	RunID       pgtype.UUID        `json:"run_id"`
+	Revision    string             `json:"revision"`
+	Body        []byte             `json:"body"`
+	ReceivedAt  pgtype.Timestamptz `json:"received_at"`
+}
+
 type RuntimeProfile struct {
 	ID             pgtype.UUID        `json:"id"`
 	WorkspaceID    pgtype.UUID        `json:"workspace_id"`
