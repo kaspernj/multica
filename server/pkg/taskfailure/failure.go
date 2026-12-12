@@ -23,11 +23,7 @@
 //     attributable to the platform/scheduler/runtime layer rather than
 //     anything the agent process did:
 //
-//     queued_expired, issue_closed, superseded_by_newer_run, runtime_offline,
-//     runtime_reconnect_timeout, runtime_recovery, timeout, iteration_limit,
-//     agent_blocked, api_invalid_request, skill_bundle_unavailable,
-//     runtime_cli_timeout, environment_prepare_failed,
-//     invalid_task_identity, runtime_access_denied
+//     See [AllReasons] for the complete canonical set.
 //
 //   - 14 agent-side values (with `agent_error.` prefix) produced by
 //     Classify(rawError) when the agent process surfaced an error string.

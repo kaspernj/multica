@@ -28,6 +28,65 @@ type taskRootRecord struct {
 	RelativePath string `json:"relative_path"`
 }
 
+// TaskRootRef is the identity a stable task-root record froze for one env
+// root. CollectTaskRootRefs hands these to the GC keyed by the record's
+// relative path, so a task dir whose owner marker is gone can be attributed
+// back to the task that claimed it instead of being skipped forever.
+type TaskRootRef struct {
+	WorkspaceID string
+	TaskID      string
+}
+
+// CollectTaskRootRefs reads the whole stable task-root index under
+// workspacesRoot. Entries still carrying the pending prefix never became
+// authoritative for any task and are skipped, as are records that do not
+// decode, name neither identity, or whose relative path does not resolve to a
+// daemon-shaped task root: attribution must never be built on something the
+// daemon itself would refuse to vouch for. A missing index is not an error —
+// it simply means nothing is attributable through it yet.
+func CollectTaskRootRefs(workspacesRoot string) (map[string]TaskRootRef, error) {
+	refs := make(map[string]TaskRootRef)
+	if workspacesRoot == "" {
+		return refs, nil
+	}
+	indexDir := filepath.Join(workspacesRoot, taskRootIndexDir)
+	entries, err := os.ReadDir(indexDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return refs, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("execenv: read task root index: %w", err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), taskRootPendingPrefix) {
+			continue
+		}
+		record, err := readTaskRootRecord(filepath.Join(indexDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		if strings.TrimSpace(record.WorkspaceID) == "" || strings.TrimSpace(record.TaskID) == "" {
+			continue
+		}
+		relative := filepath.Clean(record.RelativePath)
+		if relative == "." || filepath.IsAbs(relative) {
+			continue
+		}
+		parts := strings.Split(relative, string(filepath.Separator))
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" || parts[0] == ".." || parts[1] == ".." {
+			continue
+		}
+		if !validTaskRootSegment(parts[0], record.WorkspaceID, true) || !validTaskRootSegment(parts[1], record.TaskID, false) {
+			continue
+		}
+		refs[relative] = TaskRootRef{
+			WorkspaceID: strings.TrimSpace(record.WorkspaceID),
+			TaskID:      strings.TrimSpace(record.TaskID),
+		}
+	}
+	return refs, nil
+}
+
 // ResolveRootDir returns the one physical env root assigned to a task. The
 // first caller freezes the readable path in an index keyed only by stable IDs;
 // later claims keep that path even when display labels are added or renamed.

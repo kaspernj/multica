@@ -116,8 +116,15 @@ func waitForPidFile(t *testing.T, pidFile string) int {
 }
 
 // processAlive reports whether pid still exists. Signal 0 only performs the
-// permission/existence check.
-func processAlive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+// permission/existence check, and it also succeeds for an unreaped zombie:
+// an init-less container reaps nothing, so a killed helper lingers forever
+// unless /proc state says otherwise.
+func processAlive(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	return !exitedUnreaped(pid)
+}
 
 // waitForFile polls until path exists, so a test can synchronize on something
 // the fake CLI did rather than on how long it took to get there.
