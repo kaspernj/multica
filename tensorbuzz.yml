@@ -1,0 +1,305 @@
+# TensorBuzz build config for kaspernj/multica.
+#
+# Mirrors the Linux-executable jobs of .github/workflows/ci.yml (the repo's own
+# CI definition) onto TensorBuzz lanes: the sqlc generated-SQL check, the race
+# Go backend suite with its isolated Postgres + Redis service fixtures, the
+# frontend build/typecheck/lint/test/quality surface, the script checks, and
+# the installer shell tests. The path filters mirror .github/ci-paths.json so
+# a lane runs on exactly the changes GitHub CI scopes it to.
+#
+# Lanes that need a non-Linux runner (macos-runtime, macos-processtree,
+# windows-execenv, the macOS/Windows installer arms) have no TensorBuzz
+# equivalent — TensorBuzz runs Linux containers — and remain GitHub Actions
+# jobs. The PR-only image-budget gate reads the PR description and is not
+# reproducible here either. End-to-end Playwright is not a PR gate in
+# ci.yml, so no lane declares it.
+#
+# The base image ships Ubuntu 24.04 with Node 24, corepack, git, make, gcc and
+# curl; the build user has passwordless sudo. Go is installed per lane from the
+# pinned release tarball: go1.27.5, the current latest 1.27.x that CI's ~1.27.4
+# range resolves to (go.mod floor: go 1.26.9). 1.27.4 is too old for the
+# backend lane's govulncheck step — its stdlib findings are fixed in 1.27.5.
+# The install symlinks the toolchain into /usr/local/bin because
+# every build command runs in its own shell invocation, so an exported PATH
+# would not survive from before_install into the script phase.
+
+builds:
+  sqlc:
+    name: "sqlc generated SQL check"
+    build_container_timeout: 3600
+    # .github/ci-paths.json: sqlc
+    paths:
+      - server/pkg/db/queries/**
+      - server/pkg/db/generated/**
+      - server/ee/**
+      - server/migrations/**
+      - server/sqlc.yaml
+      - Makefile
+      - .github/workflows/ci.yml
+      - .github/ci-paths.json
+      - scripts/ci-scope.mjs
+      - scripts/ci-scope.test.mjs
+    # The anchor is defined once here and reused by the Go lanes below. A
+    # root-level before_install would be inherited as the default for EVERY
+    # build, dragging the Go toolchain into the lanes that never compile Go.
+    before_install: &go_toolchain_install
+      - curl -fsSL -o /tmp/go1.27.5.linux-amd64.tar.gz https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+      - echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  /tmp/go1.27.5.linux-amd64.tar.gz" | sha256sum -c -
+      - sudo tar -C /usr/local -xzf /tmp/go1.27.5.linux-amd64.tar.gz
+      - rm /tmp/go1.27.5.linux-amd64.tar.gz
+      - sudo ln -sf /usr/local/go/bin/go /usr/local/bin/go
+      - sudo ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt
+      - go version
+    script:
+      - make sqlc
+      - git diff --exit-code -- server/pkg/db/generated server/ee
+      - >-
+        untracked="$(git ls-files --others --exclude-standard -- server/pkg/db/generated server/ee)";
+        if [ -n "$untracked" ]; then
+        printf 'Untracked generated SQL files:\n%s\n' "$untracked";
+        exit 1;
+        fi
+
+  backend:
+    name: "Backend tests"
+    build_container_timeout: 7200
+    mem_limit: 8192m
+    # .github/ci-paths.json: backend (the race build, the oss build, the
+    # agentintegration vet, migrations, the wrapper test, both Go test halves,
+    # the darwin cross vet, and govulncheck are all backend-tests /
+    # backend-agent-tests / go-vulnerability-scan / backend-darwin-vet jobs).
+    paths:
+      - server/**
+      - packages/core/runtimes/cli-version.ts
+      - packages/core/types/inbox.ts
+      - .multica/environments.toml
+      - examples/plugins/**
+      - .env.example
+      - docker-compose.selfhost.yml
+      - scripts/agent-cli-command-names.txt
+      - scripts/go-test-with-agent-cli-guard.sh
+      - scripts/test-go.sh
+      - scripts/test-go.test.sh
+      - Makefile
+      - .github/workflows/ci.yml
+      - .github/ci-paths.json
+      - scripts/ci-scope.mjs
+      - scripts/ci-scope.test.mjs
+    # The same isolated fixtures GitHub CI gives the backend job.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        mem_limit: 2048m
+        environment:
+          POSTGRES_DB: multica
+          POSTGRES_USER: multica
+          POSTGRES_PASSWORD: multica
+        healthcheck:
+          test: pg_isready -U multica -d multica
+          interval: 5s
+          timeout: 5s
+          retries: 20
+      redis:
+        image: redis:7-alpine
+        mem_limit: 512m
+        healthcheck:
+          test: redis-cli ping
+          interval: 5s
+          timeout: 5s
+          retries: 10
+    environment:
+      DATABASE_URL: postgres://multica:multica@postgres:5432/multica?sslmode=disable
+      # REDIS_TEST_URL, not REDIS_URL: the tests talk to this Redis directly
+      # so they run alongside the Postgres-backed suite (ci.yml backend job).
+      REDIS_TEST_URL: redis://redis:6379/1
+      # CI always executes the tests it reports; a cached "ok" from an
+      # untouched package must not mask a real failure (ci.yml).
+      GOFLAGS: -count=1
+    before_install: *go_toolchain_install
+    script:
+      - cd server && go build -race ./...
+      - cd server && go build -race -tags oss ./cmd/...
+      - cd server && go vet -race -tags agentintegration ./...
+      - cd server && go run ./cmd/migrate up
+      - bash scripts/test-go.test.sh
+      # ci.yml runs both test halves on a 4 vCPU runner, and go test's package
+      # parallelism follows GOMAXPROCS (measured 2026-12-12: GOMAXPROCS=1
+      # serialized packages the default ran in parallel). A TensorBuzz build
+      # container sees every host core instead, so the unpinned suite ran ~32
+      # race-test binaries against this lane's Postgres at once; at head
+      # 91c2397a7 that oversubscription, under fleet memory contention,
+      # stretched every DB-dependent package 1.55x-2.15x and its
+      # fixed-deadline DB operations timed out — the identical config passed
+      # at head 5ab45ae41. GOMAXPROCS=4 pins the suite to ci.yml's effective
+      # parallelism.
+      - GOMAXPROCS=4 bash scripts/test-go.sh --race --only regular
+      - GOMAXPROCS=4 bash scripts/test-go.sh --race --only agent
+      - cd server && GOOS=darwin GOARCH=arm64 go vet ./...
+      - cd server && go tool govulncheck ./...
+
+  frontend:
+    name: "Frontend build, typecheck, lint and tests"
+    build_container_timeout: 7200
+    # The measured run at head 91c2397a7 OOMed at 8191 of the 8192 MB cap
+    # during the views typecheck. Queue admission prices this lane from its
+    # measured peak, not the declared cap, so the raised ceiling does not
+    # inflate the placement reservation.
+    mem_limit: 12288m
+    # .github/ci-paths.json: frontend plus docs (the docs-test job's scope).
+    paths:
+      - .github/actions/frontend-quality/**
+      - apps/web/**
+      - apps/desktop/**
+      - packages/**
+      - server/internal/handler/testdata/quick_action_bodies.json
+      - package.json
+      - .npmrc
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - patches/**
+      - turbo.json
+      - .github/workflows/ci.yml
+      - .github/ci-paths.json
+      - scripts/ci-scope.mjs
+      - scripts/ci-scope.test.mjs
+      - apps/docs/**
+      - server/pkg/taskfailure/failure.go
+    environment:
+      # Pin turbo's filesystem cache somewhere durable (ci.yml frontend jobs).
+      TURBO_CACHE_DIR: .turbo/cache
+    dependency_roots:
+      - path: .
+        package_manager: pnpm
+    # The base image ships Node with corepack but no pnpm on PATH. The managed
+    # dependency install and the direct invocations below go through
+    # `corepack pnpm`, which resolves the repository's pinned packageManager —
+    # but Turbo runs each package's own scripts through the package manager
+    # binary, which must exist on PATH (GitHub CI gets it from
+    # pnpm/action-setup@v4). The lane therefore enables corepack's pnpm shim
+    # for the build user via sudo, which the base image allows passwordlessly.
+    script:
+      - sudo corepack enable pnpm
+      - pnpm --version
+      # Mobile lives in the separate mobile-verify workflow, so the filters
+      # keep it out of this lane exactly as ci.yml does. ci.yml gets its
+      # memory bounds by splitting this surface across separate 4-core
+      # runners; this single container instead caps turbo's default
+      # concurrency of 10 — at the default the next build, the desktop
+      # bundle and the views typecheck ran at once and the container OOMed
+      # (head 91c2397a7, views#typecheck exit 137 at the cap).
+      - corepack pnpm exec turbo build typecheck lint --filter='!@multica/docs' --filter='!@multica/mobile' --concurrency=4
+      # Vitest scales its worker count to the host's core count; GitHub CI
+      # gets a 4-core runner but a TensorBuzz build container sees every host
+      # core. At head 689dc74ca the packages/ee suite took 5388 ms against its
+      # 5000 ms default deadline — worker oversubscription, not a code
+      # regression: the identical code passed on a quiet 4-core runner. Cap
+      # the workers at CI's four and bound turbo's task concurrency like the
+      # heavy invocation above. eslint-config's test script is `node --test`,
+      # which rejects --maxWorkers, so it runs outside the capped invocation.
+      - corepack pnpm exec turbo test --filter='!@multica/docs' --filter='!@multica/mobile' --filter='!@multica/views' --filter='!@multica/eslint-config' --concurrency=4 -- --maxWorkers=4
+      - corepack pnpm --filter @multica/eslint-config test
+      - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=4 --shard=1/2
+      - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=4 --shard=2/2
+      # The docs site's Vitest suite (ci.yml docs-test job).
+      - corepack pnpm --filter @multica/docs test
+      # The frontend-quality composite action, same entry points (ci.yml
+      # frontend-build step and frontend-quality job).
+      - corepack pnpm test:scripts
+      - node scripts/check-ui-wildcard-exports.mjs
+      - node scripts/check-ui-radius-tokens.mjs
+      - node scripts/check-dependency-catalog.mjs
+      - corepack pnpm knip
+
+  scripts:
+    name: "Script checks"
+    build_container_timeout: 3600
+    # .github/ci-paths.json: scripts (the script-checks job). Helm is not in
+    # the base image, so the lane installs the pinned release binary.
+    paths:
+      - .goreleaser.yml
+      - .github/workflows/release.yml
+      - .github/workflows/promote-release.yml
+      - scripts/promote-release.mjs
+      - scripts/promote-release.test.mjs
+      - scripts/generate-attachment-text-preview.mjs
+      - scripts/generate-reserved-slugs.mjs
+      - scripts/selfhost-config.test.sh
+      - scripts/drop-database.sh
+      - scripts/remove-worktree.sh
+      - scripts/worktree-db.test.sh
+      - scripts/dev-env.sh
+      - scripts/dev-env.test.sh
+      - scripts/agent-environment.sh
+      - scripts/agent-environment.test.sh
+      - .multica/environments.toml
+      - scripts/perf-compare.mjs
+      - scripts/perf-compare.test.sh
+      - scripts/selfhost-wait.sh
+      - scripts/install.sh
+      - scripts/install.ps1
+      - scripts/check.sh
+      - scripts/check.test.sh
+      - scripts/dev.sh
+      - scripts/local-env.sh
+      - scripts/init-worktree-env.sh
+      - scripts/helm-config.test.sh
+      - scripts/entrypoint.test.sh
+      - scripts/makefile-build.test.sh
+      - deploy/helm/**
+      - docker/entrypoint.sh
+      - .env.example
+      - docker-compose.selfhost.yml
+      - docker-compose.selfhost.build.yml
+      - Makefile
+      - server/internal/handler/attachment_text_preview.json
+      - server/internal/handler/reserved_slugs.json
+      - packages/views/editor/utils/text-preview-whitelist.generated.ts
+      - packages/core/paths/reserved-slugs.ts
+      - server/cmd/server/router.go
+      - .github/workflows/ci.yml
+      - .github/ci-paths.json
+      - scripts/ci-scope.mjs
+      - scripts/ci-scope.test.mjs
+    script:
+      # Path selection must be proven before it skips anything (ci.yml changes job).
+      - node --test scripts/ci-scope.test.mjs
+      # selfhost-config.test.sh resolves the compose file with `docker compose
+      # config` — a client-side operation the GitHub runner has for free, but
+      # the base image ships no Docker CLI. Install the CLI and the Compose
+      # plugin; `config` needs no daemon. The plugin lands through /tmp and
+      # `sudo install` because the build user cannot write into the root-owned
+      # cli-plugins directory directly.
+      - curl -fsSL -o /tmp/docker.tgz https://download.docker.com/linux/static/stable/x86_64/docker-28.5.1.tgz && sudo tar -C /usr/local/bin --strip-components=1 -xzf /tmp/docker.tgz docker/docker && rm /tmp/docker.tgz && docker --version
+      - curl -fsSL -o /tmp/docker-compose https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64 && sudo install -Dm 0755 /tmp/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose && rm /tmp/docker-compose && docker compose version
+      - bash scripts/selfhost-config.test.sh
+      - bash scripts/check.test.sh
+      - bash scripts/worktree-db.test.sh
+      - bash scripts/dev-env.test.sh
+      - bash scripts/agent-environment.test.sh
+      - bash scripts/perf-compare.test.sh
+      - node scripts/generate-reserved-slugs.mjs && git diff --exit-code -- packages/core/paths/reserved-slugs.ts
+      - node scripts/generate-attachment-text-preview.mjs && git diff --exit-code -- packages/views/editor/utils/text-preview-whitelist.generated.ts
+      - curl -fsSL -o /tmp/helm.tar.gz https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz && sudo tar -C /usr/local/bin --strip-components=1 -xzf /tmp/helm.tar.gz linux-amd64/helm && rm /tmp/helm.tar.gz && helm version
+      - bash scripts/helm-config.test.sh
+      - bash scripts/entrypoint.test.sh
+      - bash scripts/makefile-build.test.sh
+
+  installer:
+    name: "Installer shell tests"
+    build_container_timeout: 1800
+    # .github/ci-paths.json: installer (the ubuntu arm of the installer job;
+    # the macOS/Windows arms need non-Linux runners).
+    paths:
+      - scripts/install.sh
+      - scripts/install.test.sh
+      - scripts/install.ps1
+      - scripts/install.ps1.test.ps1
+      - .env.example
+      - docker-compose.selfhost.yml
+      - docker-compose.selfhost.build.yml
+      - .github/workflows/ci.yml
+      - .github/ci-paths.json
+      - scripts/ci-scope.mjs
+      - scripts/ci-scope.test.mjs
+    script:
+      - bash scripts/install.test.sh
