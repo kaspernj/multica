@@ -6350,17 +6350,23 @@ func (h *Handler) CancelTask(w http.ResponseWriter, r *http.Request) {
 
 	workspaceID := uuidToString(issue.WorkspaceID)
 	actorType, actorID := h.resolveActor(r, requestUserID(r), workspaceID)
-	task, err := h.TaskService.CancelTaskByUser(
-		r.Context(),
-		existing.ID,
-		h.taskCancellationActor(r.Context(), actorType, actorID),
-	)
+	result, err := h.TaskService.CancelTaskWithResult(r.Context(), existing.ID, service.CancelTaskOptions{
+		ClientSupportsDraftRestore: true,
+		CancelledBy:                h.taskCancellationActor(r.Context(), actorType, actorID),
+		UserInitiated:              true,
+		ProtectQueuedWakeLeg:       r.URL.Query().Get("allow_last_wake_leg") != "true",
+	})
+	if errors.Is(err, service.ErrLastQueuedWakeLeg) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		slog.Warn("cancel task failed", "task_id", taskID, "error", err)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
+	task := &result.Task
 	slog.Info("task cancelled by user", "task_id", taskID, "issue_id", uuidToString(task.IssueID))
 	resp := taskToResponse(*task, workspaceID)
 	// Keep this issue-scoped surface consistent with the list endpoints so a

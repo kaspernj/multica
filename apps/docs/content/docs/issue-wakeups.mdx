@@ -110,6 +110,12 @@ Rules that have ended move to **Wakeup history**. Only the rule's creator and wo
 
 To see every wakeup in the workspace, open **Autopilot** and switch to the **Issue wakeups** tab. You can filter by state (Waiting or executing, Paused, Turned off, Ended), trigger type, source, and agent, turn several off at once, or create a wakeup after picking its issue.
 
+## Stop a queued wakeup run [#stop-queued-wakeup-run]
+
+Keep automatic queue cancellation off. During a manual cleanup, cancel only a duplicate with a second unclaimed queued run for the same issue and agent. In a queue listing, the duplicate criterion is `row_number() OVER (PARTITION BY issue_id, agent_id ORDER BY created_at, id) > 1` after filtering to unclaimed queued runs. A listing is a snapshot, so a worker can claim the apparent survivor before a cancellation reaches the server.
+
+On an unclaimed wakeup run, the task and issue Stop endpoints return HTTP 409 when they cannot confirm a surviving queued run for the issue and agent. For an intentional withdrawal through the API, use `allow_last_wake_leg=true`. That override ends the wakeup run without scheduling a replacement.
+
 ## Automatic endings and pauses [#limits]
 
 - When an issue is done or cancelled, its wakeups are all turned off and runs that have not started are withdrawn. Reopening the issue does not bring them back. You cannot create wakeups on a done or cancelled issue.

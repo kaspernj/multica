@@ -1581,6 +1581,28 @@ SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
 WHERE id = $1 AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred')
 RETURNING *;
 
+-- name: LockUnclaimedIssueWakeLeg :one
+SELECT issue_id, agent_id
+FROM agent_task_queue
+WHERE id = $1 AND issue_id IS NOT NULL AND chat_session_id IS NULL
+  AND context->>'wakeup_id' IS NOT NULL
+  AND status IN ('queued', 'deferred')
+  AND dispatched_at IS NULL AND started_at IS NULL
+FOR UPDATE;
+
+-- name: LockQueuedIssueRunSurvivor :one
+-- Hold the survivor until cancellation commits. A skipped row may be in the
+-- middle of a claim or another cancellation and cannot prove survivorship.
+SELECT id
+FROM agent_task_queue
+WHERE issue_id = $1 AND agent_id = $2 AND id <> sqlc.arg(cancelled_id)
+  AND chat_session_id IS NULL
+  AND status = 'queued'
+  AND dispatched_at IS NULL AND started_at IS NULL
+ORDER BY created_at, id
+LIMIT 1
+FOR UPDATE SKIP LOCKED;
+
 -- name: CancelAgentTaskByUser :one
 -- An explicit user cancellation is a terminal acknowledgement for any
 -- delegated-failure recovery signal planned into this task. Server-initiated
