@@ -188,9 +188,18 @@ builds:
       # bundle and the views typecheck ran at once and the container OOMed
       # (head 91c2397a7, views#typecheck exit 137 at the cap).
       - corepack pnpm exec turbo build typecheck lint --filter='!@multica/docs' --filter='!@multica/mobile' --concurrency=4
-      - corepack pnpm exec turbo test --filter='!@multica/docs' --filter='!@multica/mobile' --filter='!@multica/views'
-      - corepack pnpm exec turbo test --filter='@multica/views' -- --shard=1/2
-      - corepack pnpm exec turbo test --filter='@multica/views' -- --shard=2/2
+      # Vitest scales its worker count to the host's core count; GitHub CI
+      # gets a 4-core runner but a TensorBuzz build container sees every host
+      # core. At head 689dc74ca the packages/ee suite took 5388 ms against its
+      # 5000 ms default deadline — worker oversubscription, not a code
+      # regression: the identical code passed on a quiet 4-core runner. Cap
+      # the workers at CI's four and bound turbo's task concurrency like the
+      # heavy invocation above. eslint-config's test script is `node --test`,
+      # which rejects --maxWorkers, so it runs outside the capped invocation.
+      - corepack pnpm exec turbo test --filter='!@multica/docs' --filter='!@multica/mobile' --filter='!@multica/views' --filter='!@multica/eslint-config' --concurrency=4 -- --maxWorkers=4
+      - corepack pnpm --filter @multica/eslint-config test
+      - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=4 --shard=1/2
+      - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=4 --shard=2/2
       # The docs site's Vitest suite (ci.yml docs-test job).
       - corepack pnpm --filter @multica/docs test
       # The frontend-quality composite action, same entry points (ci.yml
