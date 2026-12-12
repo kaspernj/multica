@@ -158,6 +158,7 @@ func TestSelfHostTelemetryCoalescedHumanActionsMustRetainUsersAndDates(t *testin
 		NewOriginatorSource:     pgtype.Text{String: attr.Source.String(), Valid: true},
 		NewTriggerEvidenceKind:  pgtype.Text{String: string(attr.EvidenceKind), Valid: true},
 		NewTriggerEvidenceRefID: attr.EvidenceRefID,
+		IssueStatus:             issue.Status,
 	}); err != nil {
 		t.Fatal(err)
 	}
