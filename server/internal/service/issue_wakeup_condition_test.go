@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -434,6 +435,7 @@ func TestWakeupConditionChildrenAndOtherIssue(t *testing.T) {
 
 func TestWakeupConditionPullRequestChecksWaitForNewResult(t *testing.T) {
 	f, s, issue, agent := conditionFixture(t)
+	wakeSetStatus(t, f, issue, "in_review")
 	s.Tasks.PRSnapshotsEnabled = true
 	ctx := context.Background()
 	var pr string
@@ -464,6 +466,51 @@ func TestWakeupConditionPullRequestChecksWaitForNewResult(t *testing.T) {
 	}
 	if !strings.Contains(task.HandoffNote.String, `"checks":"failure"`) || !strings.Contains(task.HandoffNote.String, `"head_sha":"bbb"`) {
 		t.Fatalf("PR facts missing: %s", task.HandoffNote.String)
+	}
+}
+
+func TestBlockedCIVerdictWaitsForOccupiedQueueSlot(t *testing.T) {
+	f, s, issue, agent := conditionFixture(t)
+	ctx := t.Context()
+	wakeSetStatus(t, f, issue, "blocked")
+	pr := f.Insert(t, "github_pull_request", testutil.Cols{
+		"workspace_id": f.WorkspaceID, "installation_id": 1, "repo_owner": "multica-ai",
+		"repo_name": "blocked-ci-test", "pr_number": 1, "title": "Blocked CI",
+		"state": "open", "html_url": "https://example.test/pr",
+		"pr_created_at": time.Now(), "pr_updated_at": time.Now(),
+		"snapshot_head_sha": "abc", "checks_rollup_state": "PENDING",
+	})
+	f.Cleanup(t, "DELETE FROM github_pull_request WHERE id=$1", pr)
+	f.Cleanup(t, "DELETE FROM issue_pull_request WHERE pull_request_id=$1", pr)
+	f.Exec(t, "INSERT INTO issue_pull_request(issue_id,pull_request_id) VALUES($1,$2)", issue, pr)
+	s.Tasks.PRSnapshotsEnabled = true
+	w := wakeCreate(t, f, s, issue, WakeupInput{AgentID: agent, Kind: "event", Instruction: "Read the CI verdict",
+		Condition: condition(t, map[string]any{"type": "pull_request", "event": "checks_finished"})})
+
+	var occupant pgtype.UUID
+	if err := f.Pool.QueryRow(ctx, `INSERT INTO agent_task_queue (issue_id, agent_id, runtime_id, status)
+		SELECT $1, id, runtime_id, 'queued' FROM agent WHERE id=$2 RETURNING id`, issue, agent).Scan(&occupant); err != nil {
+		t.Fatal(err)
+	}
+	f.Exec(t, "UPDATE github_pull_request SET checks_rollup_state='FAILURE' WHERE id=$1", pr)
+	got := wakeTick(t, f, s, w.ID)
+	task, err := f.q.GetAgentTask(ctx, got.LastTaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Status != "deferred" || !strings.Contains(task.HandoffNote.String, `"checks":"failure"`) {
+		t.Fatalf("CI verdict was not preserved in the deferred leg: %s %s", task.Status, task.HandoffNote.String)
+	}
+	if n := f.Count(t, "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND status='queued'", issue); n != 1 {
+		t.Fatalf("queued legs = %d, want 1", n)
+	}
+	f.Exec(t, "UPDATE agent_task_queue SET status='completed' WHERE id=$1", occupant)
+	if err := s.Tasks.PromoteDueDeferredTasksForRuntime(ctx, task.RuntimeID); err != nil {
+		t.Fatal(err)
+	}
+	task, err = f.q.GetAgentTask(ctx, got.LastTaskID)
+	if err != nil || task.Status != "queued" || task.TriggerEvidenceRefID != w.ID {
+		t.Fatalf("CI wake path lost after slot freed: status=%q evidence=%v err=%v", task.Status, task.TriggerEvidenceRefID, err)
 	}
 }
 

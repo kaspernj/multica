@@ -51,14 +51,8 @@ func newStaleRunFixture(t *testing.T) staleRunFixture {
 	}
 }
 
-// seedStaleRun inserts one task on the fixture's card. age pushes created_at
-// into the past so a later run can be the "newer" one, and triggerID is the
-// comment the row owes an answer to (empty means none). comment_thread_id is
-// not passed: set_agent_task_comment_thread derives it from the trigger, and
-// idx_one_pending_task_per_issue_agent_thread therefore allows one pending row
-// per trigger thread — which is exactly why a busy card legitimately holds
-// several queued rows. A row whose status means it has begun gets a started_at,
-// which is what the unstarted fence looks at.
+// seedStaleRun creates a leg with an older timestamp than the completing run.
+// The queue gate keeps one queued leg and defers subsequent issue/agent legs.
 func (f staleRunFixture) seedStaleRun(t *testing.T, status string, age time.Duration, triggerID string) pgtype.UUID {
 	t.Helper()
 	begun := status == "running" || status == "dispatched" || status == "waiting_local_directory"
@@ -267,14 +261,9 @@ func TestTerminalStatusRollbackLeavesQueuedRunsIntact(t *testing.T) {
 	}
 }
 
-// TestCompletionCancelsOnlyRunsTheNewerPassAlreadyCovers is acceptance
-// criterion 1 plus the fence that keeps it honest. Three queued rows sit on a
-// card whose newer run now completes: the row with no comment input and the row
-// whose trigger that run actually received are superseded, while the row whose
-// comment never reached the run keeps its slot — cancelling it would drop a
-// member instruction that nothing else replays, because
-// reconcileCommentsOnCompletion only covers comments created after the
-// completing run.
+// TestCompletionCancelsOnlyRunsTheNewerPassAlreadyCovers checks that an
+// overtaking run settles the old assignment and its already-delivered comment.
+// A deferred comment that still needs an answer keeps its promotion path.
 func TestCompletionCancelsOnlyRunsTheNewerPassAlreadyCovers(t *testing.T) {
 	f := newStaleRunFixture(t)
 	ctx := context.Background()
@@ -328,7 +317,7 @@ func TestCompletionCancelsOnlyRunsTheNewerPassAlreadyCovers(t *testing.T) {
 		id   pgtype.UUID
 		want string
 	}{
-		{"row whose comment went undelivered", owed, "queued"},
+		{"row whose comment went undelivered", owed, "deferred"},
 		{"dispatched row", dispatched, "dispatched"},
 		{"deferred row", deferred, "deferred"},
 	} {

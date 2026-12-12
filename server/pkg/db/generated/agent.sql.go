@@ -1418,7 +1418,7 @@ func (q *Queries) CancelQueuedAgentTasksForSession(ctx context.Context, chatSess
 }
 
 const cancelQueuedTasksSupersededByRun = `-- name: CancelQueuedTasksSupersededByRun :many
-UPDATE agent_task_queue
+UPDATE agent_task_queue AS older
 SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
     error = 'Superseded by a newer run on the same issue',
     failure_reason = 'superseded_by_newer_run',
@@ -1427,15 +1427,25 @@ SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
         'stale_queued_cancel', jsonb_build_object(
             'reason', 'superseded_by_newer_run',
             'superseded_by_task_id', $1::uuid::text))
-WHERE issue_id = $2
-  AND agent_id = $3
-  AND id <> $1
-  AND status = 'queued'
-  AND started_at IS NULL
-  AND created_at < $4
-  AND (trigger_comment_id IS NULL OR trigger_comment_id = ANY($5::uuid[]))
-  AND coalesced_comment_ids <@ $5::uuid[]
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step
+WHERE older.issue_id = $2
+  AND older.agent_id = $3
+  AND older.id <> $1
+  AND (
+      older.status = 'queued'
+      OR (older.status = 'deferred' AND older.context->>'issue_queue_wait' = 'true')
+  )
+  AND older.context->>'wakeup_id' IS NULL
+  AND older.handoff_note IS NULL AND older.context->>'workflow_handoff_revision' IS NULL
+  AND COALESCE(older.trigger_evidence_kind, 'comment') IN ('comment', 'issue_assignment')
+  AND COALESCE(older.context->>'head_sha', '') = COALESCE((
+      SELECT newer.context->>'head_sha' FROM agent_task_queue newer
+      WHERE newer.id = $1
+  ), '')
+  AND older.started_at IS NULL
+  AND older.created_at < $4
+  AND (older.trigger_comment_id IS NULL OR older.trigger_comment_id = ANY($5::uuid[]))
+  AND older.coalesced_comment_ids <@ $5::uuid[]
+RETURNING older.id, older.agent_id, older.issue_id, older.status, older.priority, older.dispatched_at, older.started_at, older.completed_at, older.result, older.error, older.created_at, older.context, older.runtime_id, older.session_id, older.work_dir, older.trigger_comment_id, older.chat_session_id, older.autopilot_run_id, older.attempt, older.max_attempts, older.parent_task_id, older.failure_reason, older.trigger_summary, older.force_fresh_session, older.is_leader_task, older.wait_reason, older.initiator_user_id, older.handoff_note, older.prepare_lease_expires_at, older.squad_id, older.runtime_mcp_overlay, older.escalation_for_task_id, older.fire_at, older.originator_user_id, older.runtime_connected_apps, older.coalesced_comment_ids, older.delivered_comment_ids, older.chat_input_task_id, older.chat_finalize_deferred_at, older.originator_source, older.delegated_from_task_id, older.retry_of_task_id, older.rerun_of_task_id, older.rule_version_id, older.trigger_evidence_kind, older.trigger_evidence_ref_id, older.accountable_user_id, older.session_rollout_missing, older.retired_session_id, older.quick_actions_disabled, older.regenerate_quick_actions_for, older.branch_name, older.durable_work_dir, older.channel_context_revision, older.comment_thread_id, older.cancelled_by_type, older.cancelled_by_id, older.cancelled_by_name, older.issue_snapshot, older.workflow_step
 `
 
 type CancelQueuedTasksSupersededByRunParams struct {
@@ -1446,7 +1456,7 @@ type CancelQueuedTasksSupersededByRunParams struct {
 	DeliveredCommentIds []pgtype.UUID      `json:"delivered_comment_ids"`
 }
 
-// Cancels an agent's queued tasks on an issue that a run of its own had already
+// Cancels ordinary queued or slot-deferred tasks that a run of the same agent already
 // overtaken: the row was created before @newer_task_created_at, and that newer
 // run has now completed.
 //
@@ -7537,23 +7547,38 @@ WHERE id = (
     SELECT t.id FROM agent_task_queue t
     WHERE t.context->>'wakeup_id' IS NULL AND t.issue_id = $12
       AND t.agent_id = $13
-      AND t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id($1::uuid)
       AND (
-          t.status = 'queued'
-          OR (t.status = 'deferred' AND t.context->>'channel_issue_media_pending' = 'true')
+          t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id($1::uuid)
+          OR (t.squad_id IS NOT DISTINCT FROM $14::uuid AND NOT EXISTS (
+              SELECT 1 FROM agent_task_queue active
+              WHERE active.issue_id = t.issue_id AND active.agent_id = t.agent_id
+                AND active.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id($1::uuid)
+                AND active.status IN ('dispatched', 'running', 'waiting_local_directory')
+          ))
       )
-      -- Head-scoped (TEN-356, #5914): never fold across HEADs. The physical
-      -- unique index is per (issue_id, agent_id, thread), so an insert-race loser can
+      AND (
+          (t.status = 'queued'
+           AND t.handoff_note IS NULL AND t.context->>'workflow_handoff_revision' IS NULL
+           AND (t.workflow_step IS NULL OR t.workflow_step = $15::text)
+           AND t.rerun_of_task_id IS NULL
+           AND COALESCE(t.trigger_evidence_kind, 'comment') IN ('comment', 'issue_assignment'))
+          OR (t.status = 'deferred'
+              AND t.context->>'channel_issue_media_pending' = 'true'
+              AND t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id($1::uuid))
+      )
+      -- Head-scoped (TEN-356, #5914): never fold across HEADs. A losing insert can
       -- collide with a pending task stamped for a DIFFERENT head_sha; merging
       -- into it would give a new-HEAD comment old-HEAD review coverage. Empty/
       -- absent head_sha (no linked PR) matches any task, preserving coalescing.
       AND (
-          COALESCE($14::text, '') = ''
-          OR t.context->>'head_sha' = $14::text
+          COALESCE($16::text, '') = ''
+          OR t.context->>'head_sha' = $16::text
       )
     ORDER BY t.created_at DESC
     LIMIT 1
+    FOR UPDATE
 )
+AND status IN ('queued', 'deferred')
 RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step
 `
 
@@ -7571,51 +7596,16 @@ type MergeCommentIntoPendingTaskParams struct {
 	NewRuntimeConnectedApps []byte      `json:"new_runtime_connected_apps"`
 	IssueID                 pgtype.UUID `json:"issue_id"`
 	AgentID                 pgtype.UUID `json:"agent_id"`
+	TriggerSquadID          pgtype.UUID `json:"trigger_squad_id"`
+	IssueStatus             string      `json:"issue_status"`
 	HeadSha                 pgtype.Text `json:"head_sha"`
 }
 
-// MUL-4195: fold a newly-arrived comment into an existing task for (issue,
-// agent) that has NOT yet been claimed, instead of letting the
-// HasPendingTaskForIssueAndAgent dedup silently DROP it. The task's prior
-// trigger_comment_id becomes a coalesced ("also cover") comment and
-// @new_trigger_comment_id becomes the new trigger, so the injected prompt shows
-// the latest deliberate instruction while the single run is still told to
-// address every folded comment.
-//
-// Target is restricted to a pre-claim task on purpose (MUL-4195 review rounds
-// 2–4). This merge is reached when HasPendingTaskForIssueAndAgent matched a
-// 'queued'/'dispatched' task, or the channel-media deferred task described
-// below. 'dispatched' is deliberately NOT a
-// target: a dispatched / waiting_local_directory / running task has already had
-// its claim response built. Folding afterward would add a planned id that is
-// absent from that response's delivered_comment_ids receipt; completion
-// reconciliation handles it instead. Ordinary 'deferred' rows remain excluded:
-// assignee-fallback escalations have their own fire_at lifecycle and may coexist
-// with a queued primary. The one exception is a task explicitly marked
-// channel_issue_media_pending. It is the issue's sole assigned-agent task and
-// has not been claimable yet, so a new comment must merge into it instead of
-// creating a competing queued task. coalesced_comment_ids remains the pre-claim
-// plan; the claim path records the actual embedded subset in
-// delivered_comment_ids.
-//
-// Recompute-on-merge (MUL-4195 review must-fix #1): originator_user_id,
-// runtime_mcp_overlay and runtime_connected_apps are re-stamped to the NEW
-// trigger comment's originator (computed by the caller). Earlier this only
-// repointed the trigger and kept the old originator's overlay/attribution, so a
-// run answering user B's comment could execute under user A's connected-app
-// capabilities and audit identity. Re-stamping means the single coalescing run
-// carries the latest deliberate instruction's originator and the matching
-// overlay — no cross-user capability bleed, no stale attribution. This also
-// removes the previous originator gate + fresh-enqueue fallback, which could not
-// create a second task anyway (the idx_one_pending_task_per_issue_agent unique
-// index allows only one queued/dispatched task per (issue, agent)) and therefore
-// silently dropped the mismatched-originator comment.
-//
-// Returns pgx.ErrNoRows when no queued task exists (it was claimed/started
-// between the dedup check and this call, or the only task is already
-// dispatched/running). The caller must NOT blindly enqueue a fresh task in that
-// case — a dispatched sibling would trip the unique index — it defers to
-// completion reconciliation unless no active task exists at all.
+// Fold into an ordinary, same-head pre-claim issue/agent leg. Shared queue
+// ownership can move to a new comment thread while that thread has no active
+// run. Channel media pending work stays thread-scoped. The row lock keeps
+// simultaneous comments from overwriting each other's delivery plans and
+// rechecks eligibility after a claim or cancellation wins the lock.
 func (q *Queries) MergeCommentIntoPendingTask(ctx context.Context, arg MergeCommentIntoPendingTaskParams) (AgentTaskQueue, error) {
 	row := q.db.QueryRow(ctx, mergeCommentIntoPendingTask,
 		arg.NewTriggerCommentID,
@@ -7631,6 +7621,8 @@ func (q *Queries) MergeCommentIntoPendingTask(ctx context.Context, arg MergeComm
 		arg.NewRuntimeConnectedApps,
 		arg.IssueID,
 		arg.AgentID,
+		arg.TriggerSquadID,
+		arg.IssueStatus,
 		arg.HeadSha,
 	)
 	var i AgentTaskQueue
@@ -7829,12 +7821,13 @@ WHERE t.runtime_id = ANY($1::uuid[])
       SELECT 1 FROM agent_task_queue occupant
       WHERE occupant.issue_id = t.issue_id
         AND occupant.agent_id = t.agent_id
-          AND occupant.comment_thread_id IS NOT DISTINCT FROM t.comment_thread_id
-        AND occupant.id <> t.id
-        AND (
-          occupant.status IN ('queued', 'dispatched')
-          OR (occupant.status = 'deferred' AND occupant.context->>'channel_issue_media_pending' = 'true')
-        )
+          AND occupant.id <> t.id
+          AND (
+            occupant.status = 'queued'
+            OR (occupant.comment_thread_id IS NOT DISTINCT FROM t.comment_thread_id
+                AND (occupant.status = 'dispatched'
+                     OR (occupant.status = 'deferred' AND occupant.context->>'channel_issue_media_pending' = 'true')))
+          )
     )
   )
 `
@@ -7941,7 +7934,7 @@ WITH due AS (
     SELECT t.id,
            t.issue_id,
            row_number() OVER (
-               PARTITION BY t.issue_id, t.agent_id, t.comment_thread_id
+               PARTITION BY t.issue_id, t.agent_id
                ORDER BY t.priority DESC, t.created_at ASC, t.id
            ) AS rn
     FROM agent_task_queue t
@@ -7959,17 +7952,18 @@ WITH due AS (
         SELECT 1 FROM agent_task_queue occupant
         WHERE occupant.issue_id = t.issue_id
           AND occupant.agent_id = t.agent_id
-          AND occupant.comment_thread_id IS NOT DISTINCT FROM t.comment_thread_id
           AND occupant.id <> t.id
           AND (
-            occupant.status IN ('queued', 'dispatched')
-            OR (occupant.status = 'deferred' AND occupant.context->>'channel_issue_media_pending' = 'true')
+            occupant.status = 'queued'
+            OR (occupant.comment_thread_id IS NOT DISTINCT FROM t.comment_thread_id
+                AND (occupant.status = 'dispatched'
+                     OR (occupant.status = 'deferred' AND occupant.context->>'channel_issue_media_pending' = 'true')))
           )
       )
 )
 UPDATE agent_task_queue
 SET status = 'queued'
-WHERE id IN (SELECT id FROM due WHERE issue_id IS NULL OR rn = 1)
+WHERE status = 'deferred' AND id IN (SELECT id FROM due WHERE issue_id IS NULL OR rn = 1)
 RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step
 `
 
@@ -7987,8 +7981,9 @@ type PromoteDueDeferredTasksForRuntimeParams struct {
 // the claim loop promotes before it claims, that error blocked every claim on the
 // runtime — including the rerun the operator was waiting for.
 //
-// Two fences: skip a row whose (issue, agent, thread) slot is already occupied, and
-// promote at most ONE row per (issue, agent, thread) so a single statement cannot collide
+// A queued leg occupies the issue/agent slot. A dispatched or media-pending
+// leg still occupies its own thread slot. Promote at most one candidate per
+// issue/agent so a single statement cannot collide
 // with itself. A skipped row stays deferred with fire_at in the past and is
 // promoted by a later tick once the slot frees, so nothing is lost — the human's
 // rerun simply goes first. Chat / quick-create rows (issue_id NULL) are outside
@@ -8079,7 +8074,7 @@ WITH due AS (
     SELECT t.id,
            t.issue_id,
            row_number() OVER (
-               PARTITION BY t.issue_id, t.agent_id, t.comment_thread_id
+               PARTITION BY t.issue_id, t.agent_id
                ORDER BY t.priority DESC, t.created_at ASC, t.id
            ) AS rn
     FROM agent_task_queue t
@@ -8097,17 +8092,18 @@ WITH due AS (
         SELECT 1 FROM agent_task_queue occupant
         WHERE occupant.issue_id = t.issue_id
           AND occupant.agent_id = t.agent_id
-          AND occupant.comment_thread_id IS NOT DISTINCT FROM t.comment_thread_id
           AND occupant.id <> t.id
           AND (
-            occupant.status IN ('queued', 'dispatched')
-            OR (occupant.status = 'deferred' AND occupant.context->>'channel_issue_media_pending' = 'true')
+            occupant.status = 'queued'
+            OR (occupant.comment_thread_id IS NOT DISTINCT FROM t.comment_thread_id
+                AND (occupant.status = 'dispatched'
+                     OR (occupant.status = 'deferred' AND occupant.context->>'channel_issue_media_pending' = 'true')))
           )
       )
 )
 UPDATE agent_task_queue
 SET status = 'queued'
-WHERE id IN (SELECT id FROM due WHERE issue_id IS NULL OR rn = 1)
+WHERE status = 'deferred' AND id IN (SELECT id FROM due WHERE issue_id IS NULL OR rn = 1)
 RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step
 `
 
