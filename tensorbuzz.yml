@@ -154,12 +154,16 @@ builds:
     dependency_roots:
       - path: .
         package_manager: pnpm
-    # The base image ships Node with corepack but no pnpm binary, and
-    # `corepack enable` cannot install global shims for the non-root build
-    # user. Every pnpm invocation therefore goes through `corepack pnpm`,
-    # which resolves the repository's pinned packageManager — the same
-    # contract TensorBuzz's managed dependency install already uses.
+    # The base image ships Node with corepack but no pnpm on PATH. The managed
+    # dependency install and the direct invocations below go through
+    # `corepack pnpm`, which resolves the repository's pinned packageManager —
+    # but Turbo runs each package's own scripts through the package manager
+    # binary, which must exist on PATH (GitHub CI gets it from
+    # pnpm/action-setup@v4). The lane therefore enables corepack's pnpm shim
+    # for the build user via sudo, which the base image allows passwordlessly.
     script:
+      - sudo corepack enable pnpm
+      - pnpm --version
       # Mobile lives in the separate mobile-verify workflow, so the filters
       # keep it out of this lane exactly as ci.yml does.
       - corepack pnpm exec turbo build typecheck lint --filter='!@multica/docs' --filter='!@multica/mobile'
