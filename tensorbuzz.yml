@@ -16,8 +16,10 @@
 #
 # The base image ships Ubuntu 24.04 with Node 24, corepack, git, make, gcc and
 # curl; the build user has passwordless sudo. Go is installed per lane from the
-# pinned release tarball, matching the CI toolchain floor (go.mod: go 1.26.9,
-# CI: ~1.27.4). The install symlinks the toolchain into /usr/local/bin because
+# pinned release tarball: go1.27.5, the current latest 1.27.x that CI's ~1.27.4
+# range resolves to (go.mod floor: go 1.26.9). 1.27.4 is too old for the
+# backend lane's govulncheck step — its stdlib findings are fixed in 1.27.5.
+# The install symlinks the toolchain into /usr/local/bin because
 # every build command runs in its own shell invocation, so an exported PATH
 # would not survive from before_install into the script phase.
 
@@ -41,10 +43,10 @@ builds:
     # root-level before_install would be inherited as the default for EVERY
     # build, dragging the Go toolchain into the lanes that never compile Go.
     before_install: &go_toolchain_install
-      - curl -fsSL -o /tmp/go1.27.4.linux-amd64.tar.gz https://go.dev/dl/go1.27.4.linux-amd64.tar.gz
-      - echo "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  /tmp/go1.27.4.linux-amd64.tar.gz" | sha256sum -c -
-      - sudo tar -C /usr/local -xzf /tmp/go1.27.4.linux-amd64.tar.gz
-      - rm /tmp/go1.27.4.linux-amd64.tar.gz
+      - curl -fsSL -o /tmp/go1.27.5.linux-amd64.tar.gz https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+      - echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  /tmp/go1.27.5.linux-amd64.tar.gz" | sha256sum -c -
+      - sudo tar -C /usr/local -xzf /tmp/go1.27.5.linux-amd64.tar.gz
+      - rm /tmp/go1.27.5.linux-amd64.tar.gz
       - sudo ln -sf /usr/local/go/bin/go /usr/local/bin/go
       - sudo ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt
       - go version
