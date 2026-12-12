@@ -319,7 +319,7 @@ func (h *Handler) stopPreviousAssigneeRuns(ctx context.Context, prev, issue db.I
 		if actorType == "agent" && uuidToString(task.AgentID) == actorID {
 			continue
 		}
-		if _, err := h.TaskService.CancelTaskByUser(ctx, task.ID, actor); err != nil {
+		if _, err := h.TaskService.CancelTaskForHandoff(ctx, task.ID, actor); err != nil {
 			slog.Warn("workflow: cancel previous run failed",
 				"issue_id", uuidToString(issue.ID), "task_id", uuidToString(task.ID), "error", err)
 		}
