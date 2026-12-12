@@ -122,15 +122,29 @@ builds:
       - cd server && go vet -race -tags agentintegration ./...
       - cd server && go run ./cmd/migrate up
       - bash scripts/test-go.test.sh
-      - bash scripts/test-go.sh --race --only regular
-      - bash scripts/test-go.sh --race --only agent
+      # ci.yml runs both test halves on a 4 vCPU runner, and go test's package
+      # parallelism follows GOMAXPROCS (measured 2026-12-12: GOMAXPROCS=1
+      # serialized packages the default ran in parallel). A TensorBuzz build
+      # container sees every host core instead, so the unpinned suite ran ~32
+      # race-test binaries against this lane's Postgres at once; at head
+      # 91c2397a7 that oversubscription, under fleet memory contention,
+      # stretched every DB-dependent package 1.55x-2.15x and its
+      # fixed-deadline DB operations timed out — the identical config passed
+      # at head 5ab45ae41. GOMAXPROCS=4 pins the suite to ci.yml's effective
+      # parallelism.
+      - GOMAXPROCS=4 bash scripts/test-go.sh --race --only regular
+      - GOMAXPROCS=4 bash scripts/test-go.sh --race --only agent
       - cd server && GOOS=darwin GOARCH=arm64 go vet ./...
       - cd server && go tool govulncheck ./...
 
   frontend:
     name: "Frontend build, typecheck, lint and tests"
     build_container_timeout: 7200
-    mem_limit: 8192m
+    # The measured run at head 91c2397a7 OOMed at 8191 of the 8192 MB cap
+    # during the views typecheck. Queue admission prices this lane from its
+    # measured peak, not the declared cap, so the raised ceiling does not
+    # inflate the placement reservation.
+    mem_limit: 12288m
     # .github/ci-paths.json: frontend plus docs (the docs-test job's scope).
     paths:
       - .github/actions/frontend-quality/**
@@ -167,8 +181,13 @@ builds:
       - sudo corepack enable pnpm
       - pnpm --version
       # Mobile lives in the separate mobile-verify workflow, so the filters
-      # keep it out of this lane exactly as ci.yml does.
-      - corepack pnpm exec turbo build typecheck lint --filter='!@multica/docs' --filter='!@multica/mobile'
+      # keep it out of this lane exactly as ci.yml does. ci.yml gets its
+      # memory bounds by splitting this surface across separate 4-core
+      # runners; this single container instead caps turbo's default
+      # concurrency of 10 — at the default the next build, the desktop
+      # bundle and the views typecheck ran at once and the container OOMed
+      # (head 91c2397a7, views#typecheck exit 137 at the cap).
+      - corepack pnpm exec turbo build typecheck lint --filter='!@multica/docs' --filter='!@multica/mobile' --concurrency=4
       - corepack pnpm exec turbo test --filter='!@multica/docs' --filter='!@multica/mobile' --filter='!@multica/views'
       - corepack pnpm exec turbo test --filter='@multica/views' -- --shard=1/2
       - corepack pnpm exec turbo test --filter='@multica/views' -- --shard=2/2
