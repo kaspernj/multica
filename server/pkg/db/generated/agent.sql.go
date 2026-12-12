@@ -7338,6 +7338,55 @@ func (q *Queries) LockAgentTaskStartClaim(ctx context.Context, arg LockAgentTask
 	return i, err
 }
 
+const lockQueuedIssueRunSurvivor = `-- name: LockQueuedIssueRunSurvivor :one
+SELECT id
+FROM agent_task_queue
+WHERE issue_id = $1 AND agent_id = $2 AND id <> $3
+  AND chat_session_id IS NULL
+  AND status = 'queued'
+  AND dispatched_at IS NULL AND started_at IS NULL
+ORDER BY created_at, id
+LIMIT 1
+FOR UPDATE SKIP LOCKED
+`
+
+type LockQueuedIssueRunSurvivorParams struct {
+	IssueID     pgtype.UUID `json:"issue_id"`
+	AgentID     pgtype.UUID `json:"agent_id"`
+	CancelledID pgtype.UUID `json:"cancelled_id"`
+}
+
+// Hold the survivor until cancellation commits. A skipped row may be in the
+// middle of a claim or another cancellation and cannot prove survivorship.
+func (q *Queries) LockQueuedIssueRunSurvivor(ctx context.Context, arg LockQueuedIssueRunSurvivorParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, lockQueuedIssueRunSurvivor, arg.IssueID, arg.AgentID, arg.CancelledID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const lockUnclaimedIssueWakeLeg = `-- name: LockUnclaimedIssueWakeLeg :one
+SELECT issue_id, agent_id
+FROM agent_task_queue
+WHERE id = $1 AND issue_id IS NOT NULL AND chat_session_id IS NULL
+  AND context->>'wakeup_id' IS NOT NULL
+  AND status IN ('queued', 'deferred')
+  AND dispatched_at IS NULL AND started_at IS NULL
+FOR UPDATE
+`
+
+type LockUnclaimedIssueWakeLegRow struct {
+	IssueID pgtype.UUID `json:"issue_id"`
+	AgentID pgtype.UUID `json:"agent_id"`
+}
+
+func (q *Queries) LockUnclaimedIssueWakeLeg(ctx context.Context, id pgtype.UUID) (LockUnclaimedIssueWakeLegRow, error) {
+	row := q.db.QueryRow(ctx, lockUnclaimedIssueWakeLeg, id)
+	var i LockUnclaimedIssueWakeLegRow
+	err := row.Scan(&i.IssueID, &i.AgentID)
+	return i, err
+}
+
 const markAgentTaskWaitingLocalDirectory = `-- name: MarkAgentTaskWaitingLocalDirectory :one
 UPDATE agent_task_queue
 SET status = 'waiting_local_directory',

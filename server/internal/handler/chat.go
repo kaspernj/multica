@@ -1975,8 +1975,9 @@ func (h *Handler) CancelTaskByUser(w http.ResponseWriter, r *http.Request) {
 		QueueAction:                queueAction,
 		CancelledBy:                h.taskCancellationActor(r.Context(), actorType, actorID),
 		UserInitiated:              true,
+		ProtectQueuedWakeLeg:       r.URL.Query().Get("allow_last_wake_leg") != "true",
 	})
-	if errors.Is(err, service.ErrTaskNoLongerQueued) {
+	if errors.Is(err, service.ErrTaskNoLongerQueued) || errors.Is(err, service.ErrLastQueuedWakeLeg) {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
