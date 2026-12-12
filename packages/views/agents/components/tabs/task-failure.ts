@@ -9,6 +9,11 @@ type AgentsT = ReturnType<typeof useT<"agents">>["t"];
 export const FAILURE_REASON_I18N_KEYS = {
   // Platform / scheduler side.
   queued_expired: "queued_expired",
+  // STOE-3000: an unstarted run retired by the transition that made it dead —
+  // the card reaching a terminal status, or a newer run of its own overtaking
+  // it. Both are cancellations, recorded so the row never reads as unexplained.
+  issue_closed: "issue_closed",
+  superseded_by_newer_run: "superseded_by_newer_run",
   runtime_offline: "runtime_offline",
   runtime_access_revoked: "runtime_access_revoked",
   runtime_reconnect_timeout: "runtime_reconnect_timeout",

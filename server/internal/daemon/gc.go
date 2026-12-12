@@ -97,6 +97,15 @@ func (d *Daemon) runGC(ctx context.Context) {
 	}
 
 	stats := &gcStats{byPattern: map[string]int{}}
+
+	// Snapshot the stable task-root index once per cycle, before the walk.
+	// The decisions below can then attribute a task dir whose owner marker
+	// is gone back to the task that claimed it (STOE-2366) instead of
+	// skipping it forever. Records are immutable once installed, so a
+	// snapshot taken at cycle start stays truthful for the cycle; a failed
+	// read keeps the previous one.
+	d.refreshTaskRootRefs(root)
+
 	for _, wsEntry := range entries {
 		// Skip every daemon-internal dot directory, not just .repos. A
 		// workspace directory is always a UUID, so a dot-prefixed entry is one
@@ -338,10 +347,12 @@ func (d *Daemon) applyGCActionWithChatMeta(ctx context.Context, taskDir string, 
 		return 0
 	}
 	if action != gcActionSkip {
-		if _, err := d.gcTaskDirOwner(taskDir); err != nil {
-			d.warnUnownedTaskDir(taskDir, err)
-			stats.skipped++
-			return 0
+		if !removal.unattributable {
+			if _, err := d.gcTaskDirOwner(taskDir); err != nil {
+				d.warnUnownedTaskDir(taskDir, err)
+				stats.skipped++
+				return 0
+			}
 		}
 		release, ok := d.reserveEnvRootForGC(taskDir)
 		if !ok {
@@ -349,10 +360,25 @@ func (d *Daemon) applyGCActionWithChatMeta(ctx context.Context, taskDir string, 
 			return 0
 		}
 		defer release()
-		// Re-read provenance after taking the exclusion lock so a concurrent
-		// reset cannot change ownership between validation and mutation.
-		if _, err := d.gcTaskDirOwner(taskDir); err != nil {
-			d.warnUnownedTaskDir(taskDir, err)
+		if !removal.unattributable {
+			// Re-read provenance after taking the exclusion lock so a
+			// concurrent reset cannot change ownership between validation
+			// and mutation.
+			if _, err := d.gcTaskDirOwner(taskDir); err != nil {
+				d.warnUnownedTaskDir(taskDir, err)
+				stats.skipped++
+				return 0
+			}
+		} else if present, markerErr := execenv.EnvRootOwnerMarkerPresent(taskDir); markerErr != nil {
+			// An unreadable marker is not a license to remove: keep the
+			// directory and let the next cycle decide again.
+			d.logger.Warn("gc: owner marker unreadable while removing unattributable dir", "dir", taskDir, "error", markerErr)
+			stats.skipped++
+			return 0
+		} else if present {
+			// A task claimed this root between the decision and the
+			// reservation. Keep it; the next cycle decides again.
+			d.logger.Info("gc: task dir claimed after unattributable decision; retained", "dir", taskDir)
 			stats.skipped++
 			return 0
 		}
@@ -361,7 +387,13 @@ func (d *Daemon) applyGCActionWithChatMeta(ctx context.Context, taskDir string, 
 	removedBefore := stats.artifactRemoved
 	switch action {
 	case gcActionClean, gcActionOrphan:
-		bytes, removed := d.cleanTaskDir(taskDir)
+		var bytes int64
+		var removed bool
+		if removal.unattributable {
+			bytes, removed = d.cleanUnattributableDir(taskDir, removal.owner)
+		} else {
+			bytes, removed = d.cleanTaskDir(taskDir)
+		}
 		if !removed {
 			stats.skipped++
 			return 0
@@ -373,6 +405,9 @@ func (d *Daemon) applyGCActionWithChatMeta(ctx context.Context, taskDir string, 
 		}
 		stats.bytesReclaimed += bytes
 		attrs := []any{"dir", taskDir, "bytes_reclaimed", bytes, "reason", removal.reason}
+		if removal.owner != nil {
+			attrs = append(attrs, "task", removal.owner.TaskID, "workspace", removal.owner.WorkspaceID)
+		}
 		if removal.retention > 0 {
 			attrs = append(attrs, "retention", removal.retention)
 		}
@@ -447,6 +482,14 @@ type gcRemovalDetails struct {
 	reason    string
 	status    string
 	retention time.Duration
+	// owner restores the identity a stable task-root record froze for an
+	// unattributable dir, so the removal can drop the record together with
+	// the directory. Nil when the dir was reclaimed on evidence alone.
+	owner *execenv.EnvRootOwner
+	// unattributable marks a removal whose ownership evidence is not the
+	// owner marker. applyGCActionWithChatMeta swaps the marker gate for the
+	// matching re-proof: marker absence for evidence-gated dirs.
+	unattributable bool
 }
 
 type gcAction int
@@ -482,12 +525,19 @@ func (d *Daemon) taskDirGCDecision(ctx context.Context, taskDir string) (gcActio
 
 	meta, err := execenv.ReadGCMeta(taskDir)
 	if err != nil {
-		if _, ownerErr := d.gcTaskDirOwner(taskDir); ownerErr != nil {
-			d.warnUnownedTaskDir(taskDir, ownerErr)
-			return gcActionSkip, nil, gcRemovalDetails{}
+		_, ownerErr := d.gcTaskDirOwner(taskDir)
+		if ownerErr == nil {
+			action, removal := d.orphanByMTime(taskDir, "no meta")
+			return action, nil, removal
 		}
-		action, removal := d.orphanByMTime(taskDir, "no meta")
-		return action, nil, removal
+		// No marker to vouch for the directory: try the stable task-root
+		// index, then evidence, before falling back to the permanent skip
+		// (STOE-2366 measured lane dirs stuck in this branch forever).
+		if action, removal, ok := d.unattributableDirDecision(taskDir); ok {
+			return action, nil, removal
+		}
+		d.warnUnownedTaskDir(taskDir, ownerErr)
+		return gcActionSkip, nil, gcRemovalDetails{}
 	}
 
 	action, removal := d.shouldCleanTaskDirForKind(ctx, taskDir, meta)
@@ -607,6 +657,215 @@ func (d *Daemon) orphanByMTime(taskDir, reason string) (gcAction, gcRemovalDetai
 		return gcActionOrphan, gcRemovalDetails{reason: reason, retention: d.cfg.GCOrphanTTL}
 	}
 	return gcActionSkip, gcRemovalDetails{}
+}
+
+// unattributableDirDecision decides for a task dir that has no GC meta and no
+// valid owner marker — the directories the ownership gate used to skip on
+// every cycle forever (STOE-2366 measured 15 lane dirs and a growing count).
+// Two attributions are tried in order:
+//
+//  1. The stable task-root index. A record resolving to exactly this dir is
+//     the daemon's own frozen provenance, published at claim time and never
+//     rewritten, so the dir follows the ordinary orphan policy with its
+//     recorded identity restored and the record removable with it.
+//
+//  2. Evidence in place of a marker that no longer exists: the parent
+//     workspace dir must carry the daemon's own name shape (a UUID or a
+//     <label>-<task key> segment), the env root's execution lock must not be
+//     held — the kernel releases it when the holder dies, the same liveness
+//     proof the task-temp sweep uses — and nothing anywhere under the dir may
+//     have been touched within GCOrphanTTL. The root mtime alone cannot carry
+//     the idle gate: a long run writing inside existing files leaves it
+//     frozen, so the idle check walks the subtree.
+//
+// ok=false means keep the directory; the caller warns about it as unowned.
+// The active-env-root check in shouldCleanTaskDir's caller has already ruled
+// out a task running here, and applyGCActionWithChatMeta re-proves marker
+// absence after reserving the root, so a claim that races the decision still
+// wins.
+func (d *Daemon) unattributableDirDecision(taskDir string) (gcAction, gcRemovalDetails, bool) {
+	if ref, ok := d.taskRootRef(taskDir); ok {
+		owner := execenv.EnvRootOwner{WorkspaceID: ref.WorkspaceID, TaskID: ref.TaskID}
+		if execenv.ValidateEnvRootOwnerPath(d.cfg.WorkspacesRoot, taskDir, owner) == nil {
+			if action, removal, ok := d.idleOrphanDecision(taskDir, "no meta; owner from task root index"); ok {
+				removal.owner = &owner
+				removal.unattributable = true
+				return action, removal, true
+			}
+		}
+	}
+	// The parent workspace dir must carry the daemon's own name shape, or
+	// this is not a workspace the daemon manages and its children are not
+	// task dirs it may reclaim: agent homes, cache directories and
+	// hand-made trees parked under the workspaces root would otherwise walk
+	// straight into the evidence path.
+	if !isDaemonWorkspaceDirName(filepath.Base(filepath.Dir(taskDir))) {
+		return gcActionSkip, gcRemovalDetails{}, false
+	}
+	if action, removal, ok := d.idleOrphanDecision(taskDir, "no meta; unattributable"); ok {
+		removal.unattributable = true
+		return action, removal, true
+	}
+	return gcActionSkip, gcRemovalDetails{}, false
+}
+
+// idleOrphanDecision reclaims a dir only once nothing anywhere under it has
+// been touched within GCOrphanTTL and the execution lock is provably not
+// held. The caller has already ruled out an active env root. Returns
+// ok=false for "keep".
+func (d *Daemon) idleOrphanDecision(taskDir, reason string) (gcAction, gcRemovalDetails, bool) {
+	info, err := os.Stat(taskDir)
+	if err != nil {
+		return gcActionSkip, gcRemovalDetails{}, false
+	}
+	// The root mtime is part of the subtree: a root touched inside the TTL
+	// is not idle, and checking it first keeps the common recent case from
+	// paying for a full walk every cycle.
+	if time.Since(info.ModTime()) <= d.cfg.GCOrphanTTL {
+		return gcActionSkip, gcRemovalDetails{}, false
+	}
+	live, liveErr := execenv.EnvRootExecutionLive(taskDir)
+	if liveErr != nil {
+		d.logger.Warn("gc: env root liveness probe failed", "dir", taskDir, "error", liveErr)
+		return gcActionSkip, gcRemovalDetails{}, false
+	}
+	if live {
+		return gcActionSkip, gcRemovalDetails{}, false
+	}
+	newest, walkErr := newestMTime(taskDir)
+	if walkErr != nil {
+		d.logger.Warn("gc: idle scan of unattributable dir failed", "dir", taskDir, "error", walkErr)
+		return gcActionSkip, gcRemovalDetails{}, false
+	}
+	if time.Since(newest) <= d.cfg.GCOrphanTTL {
+		return gcActionSkip, gcRemovalDetails{}, false
+	}
+	return gcActionOrphan, gcRemovalDetails{reason: reason, retention: d.cfg.GCOrphanTTL}, true
+}
+
+// refreshTaskRootRefs snapshots the stable task-root index for the GC
+// decisions. runGC calls it once per cycle; tests call it directly to
+// populate the snapshot without running a full cycle. A failed read keeps
+// the previous snapshot: records are immutable, so a stale snapshot can
+// only miss a fresh record, and missing attribution falls through to the
+// evidence path rather than widening what gets reclaimed.
+func (d *Daemon) refreshTaskRootRefs(root string) {
+	refs, err := execenv.CollectTaskRootRefs(root)
+	if err != nil {
+		d.logger.Warn("gc: task root index snapshot failed", "error", err)
+		return
+	}
+	d.gcTaskRootRefs.Store(&refs)
+}
+
+// taskRootRef returns the identity the stable task-root index froze for the
+// task dir at taskDir, when a record resolves to exactly that directory.
+// The snapshot is refreshed once per GC cycle; a missing one attributes
+// nothing, which only ever narrows what gets reclaimed.
+func (d *Daemon) taskRootRef(taskDir string) (execenv.TaskRootRef, bool) {
+	rel, err := filepath.Rel(d.cfg.WorkspacesRoot, taskDir)
+	if err != nil {
+		return execenv.TaskRootRef{}, false
+	}
+	snapshot := d.gcTaskRootRefs.Load()
+	if snapshot == nil {
+		return execenv.TaskRootRef{}, false
+	}
+	ref, ok := (*snapshot)[filepath.Clean(rel)]
+	return ref, ok
+}
+
+// isDaemonWorkspaceDirName reports whether name is a directory name the
+// daemon creates for a workspace: either the workspace UUID itself or a
+// readable <label>-<task key> segment (readablePathSegment in execenv).
+// Anything else parked under the workspaces root — an agent home, a cache
+// directory, a hand-made tree — is not a workspace this daemon manages, so
+// its children are not task dirs it may reclaim.
+func isDaemonWorkspaceDirName(name string) bool {
+	if isUUIDShape(name) {
+		return true
+	}
+	idx := strings.LastIndex(name, "-")
+	if idx <= 0 {
+		return false
+	}
+	return isTaskKeyShape(name[idx+1:])
+}
+
+// isTaskKeyShape reports whether s is the stable identity suffix a task or
+// workspace path segment carries: the last 12 lowercase hex chars of a
+// UUIDv7 id (taskKey). The daemon's own ids are UUIDs, so this is the shape
+// its readable segments end in.
+func isTaskKeyShape(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// isUUIDShape reports whether name is a canonical lowercase UUID
+// (8-4-4-4-12 hex). Workspace directories created before readable labels
+// existed are named by the workspace UUID alone.
+func isUUIDShape(name string) bool {
+	if len(name) != 36 {
+		return false
+	}
+	pos := 0
+	for i, partLen := range [5]int{8, 4, 4, 4, 12} {
+		if i > 0 {
+			if name[pos] != '-' {
+				return false
+			}
+			pos++
+		}
+		for j := 0; j < partLen; j++ {
+			c := name[pos+j]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return false
+			}
+		}
+		pos += partLen
+	}
+	return true
+}
+
+// newestMTime returns the most recent mtime anywhere under root, including
+// root itself. Unreadable entries surface as an error: a directory the walk
+// cannot see through is not provably idle. Linked directories are never
+// descended into (see linkedDirModes), the same contract every other task-dir
+// walk keeps.
+func newestMTime(root string) (time.Time, error) {
+	newest := time.Time{}
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&linkedDirModes != 0 {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		if info.ModTime().After(newest) {
+			newest = info.ModTime()
+		}
+		return nil
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	return newest, nil
 }
 
 // isAccessNotFound detects the 404 returned by gc-check endpoints. The same
@@ -929,6 +1188,30 @@ func (d *Daemon) cleanTaskDir(taskDir string) (bytes int64, removed bool) {
 	}
 	if err := execenv.RemoveRootDirRecord(d.cfg.WorkspacesRoot, taskDir, *owner); err != nil {
 		d.logger.Warn("gc: remove stable task root record failed", "dir", taskDir, "error", err)
+	}
+	return bytes, true
+}
+
+// cleanUnattributableDir removes a task dir the marker gate no longer vouches
+// for. owner is the identity a stable task-root record froze, when one exists;
+// its record is removed together with the directory. Without an owner there
+// is no record to remove — the evidence path reclaimed on workspace shape,
+// lock liveness and subtree idle alone. The caller holds the env-root
+// reservation and has re-proven marker absence, so no task can be mid-claim
+// here.
+func (d *Daemon) cleanUnattributableDir(taskDir string, owner *execenv.EnvRootOwner) (bytes int64, removed bool) {
+	bytes = dirSize(taskDir)
+	if err := execenv.RemoveCursorMcpAuthLink(taskDir, d.cfg.Profile); err != nil {
+		d.logger.Warn("gc: remove cursor mcp auth link failed", "dir", taskDir, "error", err)
+	}
+	if err := os.RemoveAll(taskDir); err != nil {
+		d.logger.Warn("gc: remove unattributable task dir failed", "dir", taskDir, "error", err)
+		return 0, false
+	}
+	if owner != nil {
+		if err := execenv.RemoveRootDirRecord(d.cfg.WorkspacesRoot, taskDir, *owner); err != nil {
+			d.logger.Warn("gc: remove stable task root record failed", "dir", taskDir, "error", err)
+		}
 	}
 	return bytes, true
 }
@@ -1314,7 +1597,28 @@ const (
 	gitCmdTimeout         = 30 * time.Second
 	gitMaintenanceTimeout = 10 * time.Minute
 	repoMaintenanceMarker = ".multica-maintenance-pending"
+
+	// repoMaintenanceMaxDefer bounds how long pending heavy repo maintenance
+	// may wait for an idle fleet. The deferral exists because agent CLIs can
+	// mutate linked-worktree refs outside the daemon's gate, but a fleet that
+	// runs tasks continuously never becomes idle, so without a bound the
+	// maintenance never runs and the pending refs are never pruned
+	// (STOE-2366). Once the marker has waited this long, maintenance runs even
+	// with tasks active; the foreground-priority gate still yields to a task
+	// that needs the repo.
+	repoMaintenanceMaxDefer = 24 * time.Hour
 )
+
+// repoMaintenanceOverdue reports whether the pending-maintenance marker has
+// been waiting longer than repoMaintenanceMaxDefer. No marker means nothing
+// is pending, which is not overdue.
+func repoMaintenanceOverdue(barePath string, now time.Time) bool {
+	info, err := os.Stat(filepath.Join(barePath, repoMaintenanceMarker))
+	if err != nil {
+		return false
+	}
+	return now.Sub(info.ModTime()) > repoMaintenanceMaxDefer
+}
 
 // pruneRepoWorktrees runs `git worktree prune` on all bare repos in the cache,
 // then evicts the ones nothing needs anymore.
@@ -1623,9 +1927,20 @@ func (d *Daemon) pruneWorktreeLocked(ctx context.Context, barePath string) {
 	// in-process repository gate. Do not start heavy maintenance while any task
 	// is active; a new task or checkout that arrives after this check preempts
 	// through the maintenance context below.
-	if d.activeTasks.Load() > 0 {
+	//
+	// The wait is bounded, though: a fleet that runs tasks continuously never
+	// satisfies "no task is active", so an unbounded wait defers the maintenance
+	// forever while the pending marker accumulates (STOE-2366 measured 90 repos
+	// pending for three weeks). Once the marker has waited past
+	// repoMaintenanceMaxDefer, run anyway — the foreground-priority gate and
+	// ErrMaintenancePreempted still yield to a task that needs this repo.
+	overdue := repoMaintenanceOverdue(barePath, time.Now())
+	if d.activeTasks.Load() > 0 && !overdue {
 		d.logger.Debug("gc: heavy repo maintenance deferred while tasks are active", "repo", barePath)
 		return
+	}
+	if d.activeTasks.Load() > 0 && overdue {
+		d.logger.Info("gc: pending repo maintenance overdue; running with tasks active", "repo", barePath)
 	}
 
 	// Heavier maintenance only runs when we actually removed refs, so we don't
@@ -1641,7 +1956,7 @@ func (d *Daemon) pruneWorktreeLocked(ctx context.Context, barePath string) {
 	}
 	completed := true
 	for _, step := range maintenance {
-		if ctx.Err() != nil || d.activeTasks.Load() > 0 {
+		if ctx.Err() != nil || (!overdue && d.activeTasks.Load() > 0) {
 			return
 		}
 		before := snapshotRepoMaintenanceLocks(barePath)
