@@ -210,14 +210,38 @@ reference (`in_progress` on start, `in_review` on delivery) do not apply.
   ends: finishing a step means moving the issue to the next status yourself,
   with the command the block names. A column can also name a "needs changes"
   status that sends the issue back.
-- **Entering a step you handle starts your run.** Even when your own run makes
-  the move, a run for the new step queues behind the current one, and the
-  write skips your own event wakeups so one change starts one run. Do not add
-  a wakeup to catch it.
+- **Entering a step you handle starts your run.** The step's handler is the
+  target whether or not they already own the issue and whether or not their
+  own run made the move — neither equality suppresses the dispatch. The new run
+  queues behind the current one, and the write skips your own event wakeups so
+  one change starts one run. Do not add a wakeup to catch it.
+- **A waiting run absorbs the next handoff.** The entry skips dispatch when
+  that issue and handler already hold a `queued` or `dispatched` run, or a
+  `deferred` run still waiting for channel media to bind. A run a wakeup rule
+  created never absorbs it, and once the issue has a linked PR head, only a
+  pending run stamped with that same head absorbs it — after the head moves,
+  the entry dispatches again. A `running` task does not block it, and
+  re-selecting the status the issue already holds enters no step.
+- **The write says whether a run started.** On a build with issue-write outcome
+  support — the deployed build has it, an older one sends no field at all —
+  `issue status`, `issue update` and `issue assign` with `--output json` report
+  `run_outcome`: `status` is `queued`, `coalesced`, `deferred` or `blocked`, and
+  `reason_code` is the stable dispatch reason behind it. Absence carries no
+  single meaning. The write may never have entered the dispatch path — the
+  status did not change, the step names no handler, the assignee is a member —
+  or the run may have started and the server withheld the receipt because you
+  may not invoke that assignee. So an absent field proves nothing on its own:
+  read the step's handler with `multica project workflow get <project-id>`, and
+  whether a run exists at all with `multica issue runs <issue-id>`.
 - **A step without a handler starts nothing.** Entering it keeps the
   assignee and queues no run. If you move the issue into such a step and its
   work is still yours, keep working in this run; ending the run there leaves
-  the issue waiting for someone to pick it up.
+  the issue waiting for someone to pick it up. To wake that owner anyway,
+  re-dispatch one of their earlier runs with
+  `multica issue rerun-task <run-id>` — it replays that run's agent and trigger
+  context, so choose a run whose agent is the owner you want (ids from
+  `multica issue runs <issue-id> --full-id`); to make the column wake them by
+  itself, give it a handler with `multica workflow handoff set`.
 - **A run works one step.** A run is bound to the status the issue was at when
   it was queued, and moves along with your own status changes. If someone else
   moves the issue while you work, your status changes are refused with
