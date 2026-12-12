@@ -73,7 +73,39 @@ func TestRunAgentTasksRequestsUsageForJSON(t *testing.T) {
 	}
 }
 
-func TestRunAgentTasksPagination(t *testing.T) {
+// The continuation has to travel inside the JSON a caller already parses: a
+// caller that keeps stdout parseable cannot read a stderr hint, and the only
+// alternative left to it is rebuilding a cursor from a row it already holds.
+func TestRunAgentTasksJSONCarriesNextCursorInPayload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("MULTICA_AGENT_ID", "")
+	t.Setenv("MULTICA_TASK_ID", "")
+	cursor := "2026-09-24T01:02:03.123456Z|00000000-0000-0000-0000-000000000001"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("before"); got != "" {
+			t.Errorf("before = %q, want no cursor on the first page", got)
+		}
+		w.Header().Set("X-Agent-Tasks-Next-Cursor", cursor)
+		_, _ = w.Write([]byte(`[{"id":"task-1"}]`))
+	}))
+	defer srv.Close()
+	setCLITestServerEnv(t, srv.URL)
+
+	cmd := newAgentTasksTestCmd()
+	output, err := captureStdout(t, func() error { return runAgentTasks(cmd, []string{"agent-123"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := decodeAgentTasksPage(t, output)
+	if len(page.Tasks) != 1 || page.Tasks[0]["id"] != "task-1" {
+		t.Fatalf("tasks = %v", page.Tasks)
+	}
+	if page.NextCursor == nil || *page.NextCursor != cursor {
+		t.Fatalf("next_cursor = %v, want %q", page.NextCursor, cursor)
+	}
+}
+
+func TestRunAgentTasksSendsNextCursorBackAsBefore(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("MULTICA_AGENT_ID", "")
 	t.Setenv("MULTICA_TASK_ID", "")
@@ -83,13 +115,66 @@ func TestRunAgentTasksPagination(t *testing.T) {
 			t.Errorf("pagination query = %s", r.URL.RawQuery)
 		}
 		w.Header().Set("X-Agent-Tasks-Next-Cursor", cursor)
+		_, _ = w.Write([]byte(`[{"id":"task-2"}]`))
+	}))
+	defer srv.Close()
+	setCLITestServerEnv(t, srv.URL)
+
+	cmd := newAgentTasksTestCmd()
+	_ = cmd.Flags().Set("limit", "7")
+	_ = cmd.Flags().Set("before", cursor)
+	output, err := captureStdout(t, func() error { return runAgentTasks(cmd, []string{"agent-123"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page := decodeAgentTasksPage(t, output); page.NextCursor == nil || *page.NextCursor != cursor {
+		t.Fatalf("next_cursor = %v, want the same cursor to keep the walk going", page.NextCursor)
+	}
+}
+
+// An absent header is the server's answer that this is the last page, so the
+// payload has to say so rather than leave the field out.
+func TestRunAgentTasksFinalPageReportsNullCursor(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("MULTICA_AGENT_ID", "")
+	t.Setenv("MULTICA_TASK_ID", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`[{"id":"task-1"}]`))
 	}))
 	defer srv.Close()
 	setCLITestServerEnv(t, srv.URL)
+
 	cmd := newAgentTasksTestCmd()
-	_ = cmd.Flags().Set("limit", "7")
-	_ = cmd.Flags().Set("before", cursor)
+	output, err := captureStdout(t, func() error { return runAgentTasks(cmd, []string{"agent-123"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output, `"next_cursor": null`) {
+		t.Fatalf("terminal page = %s", output)
+	}
+	if page := decodeAgentTasksPage(t, output); page.NextCursor != nil {
+		t.Fatalf("next_cursor = %v, want null", *page.NextCursor)
+	}
+}
+
+// Table output has no payload to carry the cursor, so it keeps the stderr line
+// and stays out of the printed table.
+func TestRunAgentTasksTableReportsContinuationOnStderr(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("MULTICA_AGENT_ID", "")
+	t.Setenv("MULTICA_TASK_ID", "")
+	cursor := "2026-09-24T01:02:03.123456Z|00000000-0000-0000-0000-000000000001"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Agent-Tasks-Next-Cursor", cursor)
+		_, _ = w.Write([]byte(`[{"id":"task-1"}]`))
+	}))
+	defer srv.Close()
+	setCLITestServerEnv(t, srv.URL)
+
+	cmd := newAgentTasksTestCmd()
+	if err := cmd.Flags().Set("output", "table"); err != nil {
+		t.Fatal(err)
+	}
 	var stderr bytes.Buffer
 	cmd.SetErr(&stderr)
 	output, err := captureStdout(t, func() error { return runAgentTasks(cmd, []string{"agent-123"}) })
@@ -99,10 +184,25 @@ func TestRunAgentTasksPagination(t *testing.T) {
 	if !strings.Contains(stderr.String(), "--before") || !strings.Contains(stderr.String(), cursor) {
 		t.Fatalf("missing continuation: %s", stderr.String())
 	}
-	var rows []map[string]any
-	if err := json.Unmarshal([]byte(output), &rows); err != nil {
-		t.Fatalf("stdout must remain JSON: %s", output)
+	if strings.Contains(output, "next_cursor") || strings.Contains(output, cursor) {
+		t.Fatalf("table output carries pagination prose: %s", output)
 	}
+}
+
+// decodeAgentTasksPage parses the `agent tasks --output json` envelope.
+func decodeAgentTasksPage(t *testing.T, output string) struct {
+	Tasks      []map[string]any `json:"tasks"`
+	NextCursor *string          `json:"next_cursor"`
+} {
+	t.Helper()
+	var page struct {
+		Tasks      []map[string]any `json:"tasks"`
+		NextCursor *string          `json:"next_cursor"`
+	}
+	if err := json.Unmarshal([]byte(output), &page); err != nil {
+		t.Fatalf("stdout is not the JSON envelope: %s", output)
+	}
+	return page
 }
 
 func TestRunAgentTasksKeepsTableRequestLightweight(t *testing.T) {
