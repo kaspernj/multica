@@ -60,6 +60,31 @@ BEGIN
         RETURN NULL;
     END IF;
 
+    -- A distinct thread can already be waiting behind the queued occupant.
+    -- Serialize concurrent replies with its insertion just as for a queued
+    -- leg. The caller retries through the same atomic attribution merge.
+    IF TG_OP = 'INSERT' AND NEW.trigger_evidence_kind = 'comment'
+       AND NEW.retry_of_task_id IS NULL AND NEW.rerun_of_task_id IS NULL
+       AND NEW.context->>'wakeup_id' IS NULL
+       AND NEW.handoff_note IS NULL AND NEW.context->>'workflow_handoff_revision' IS NULL
+       AND EXISTS (
+           SELECT 1 FROM agent_task_queue waiting
+           WHERE waiting.issue_id = NEW.issue_id AND waiting.agent_id = NEW.agent_id
+             AND waiting.comment_thread_id IS NOT DISTINCT FROM NEW.comment_thread_id
+             AND waiting.status = 'deferred' AND waiting.context->>'issue_queue_wait' = 'true'
+             AND waiting.trigger_evidence_kind = 'comment'
+             AND waiting.retry_of_task_id IS NULL AND waiting.rerun_of_task_id IS NULL
+             AND waiting.context->>'wakeup_id' IS NULL AND waiting.handoff_note IS NULL
+             AND waiting.context->>'workflow_handoff_revision' IS NULL
+             AND (waiting.workflow_step IS NULL OR waiting.workflow_step = NEW.workflow_step)
+             AND waiting.squad_id IS NOT DISTINCT FROM NEW.squad_id
+             AND waiting.is_leader_task = NEW.is_leader_task
+             AND (COALESCE(NEW.context->>'head_sha', '') = '' OR waiting.context->>'head_sha' = NEW.context->>'head_sha')
+       ) THEN
+        RAISE unique_violation USING MESSAGE = 'issue agent already has a deferred task in this thread',
+            CONSTRAINT = 'idx_one_queued_task_per_issue_agent';
+    END IF;
+
     SELECT * INTO occupant
     FROM agent_task_queue
     WHERE issue_id = NEW.issue_id AND agent_id = NEW.agent_id
@@ -82,6 +107,9 @@ BEGIN
         END IF;
     ELSIF TG_OP = 'INSERT'
        AND NEW.trigger_evidence_kind IN ('comment', 'issue_assignment')
+       AND (occupant.comment_thread_id IS NOT DISTINCT FROM NEW.comment_thread_id
+            OR (occupant.comment_thread_id IS NULL AND occupant.trigger_comment_id IS NULL
+                AND occupant.trigger_evidence_kind = 'issue_assignment'))
        AND COALESCE(occupant.trigger_evidence_kind, 'comment') IN ('comment', 'issue_assignment')
        AND NEW.context->>'wakeup_id' IS NULL AND occupant.context->>'wakeup_id' IS NULL
        AND NEW.handoff_note IS NULL AND occupant.handoff_note IS NULL

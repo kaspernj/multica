@@ -1871,7 +1871,9 @@ SELECT count(*) > 0 AS has_pending FROM agent_task_queue
 WHERE context->>'wakeup_id' IS NULL AND issue_id = $1 AND agent_id = $2
   AND (
     status IN ('queued', 'dispatched')
-    OR (status = 'deferred' AND context->>'channel_issue_media_pending' = 'true')
+    OR (status = 'deferred' AND (context->>'channel_issue_media_pending' = 'true'
+        OR (context->>'issue_queue_wait' = 'true' AND trigger_evidence_kind = 'comment'
+            AND retry_of_task_id IS NULL AND rerun_of_task_id IS NULL)))
   )
   AND (
     COALESCE(sqlc.narg('head_sha')::text, '') = ''
@@ -1914,9 +1916,8 @@ WHERE context->>'wakeup_id' IS NULL AND issue_id = @issue_id
   AND comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(sqlc.narg('thread_comment_id')::uuid);
 
 -- name: MergeCommentIntoPendingTask :one
--- Fold into an ordinary, same-head pre-claim issue/agent leg. Shared queue
--- ownership can move to a new comment thread while that thread has no active
--- run. Channel media pending work stays thread-scoped. The row lock keeps
+-- Fold into an ordinary, same-head pre-claim leg in the same thread, or
+-- attach the first thread to a queued assignment. The row lock keeps
 -- simultaneous comments from overwriting each other's delivery plans and
 -- rechecks eligibility after a claim or cancellation wins the lock.
 UPDATE agent_task_queue
@@ -1949,12 +1950,15 @@ WHERE id = (
       AND t.agent_id = @agent_id
       AND (
           t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@new_trigger_comment_id::uuid)
-          OR (t.squad_id IS NOT DISTINCT FROM sqlc.narg('trigger_squad_id')::uuid AND NOT EXISTS (
-              SELECT 1 FROM agent_task_queue active
-              WHERE active.issue_id = t.issue_id AND active.agent_id = t.agent_id
-                AND active.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@new_trigger_comment_id::uuid)
-                AND active.status IN ('dispatched', 'running', 'waiting_local_directory')
-          ))
+          OR (t.status = 'queued' AND t.trigger_comment_id IS NULL
+              AND t.comment_thread_id IS NULL AND t.trigger_evidence_kind = 'issue_assignment'
+              AND t.squad_id IS NOT DISTINCT FROM sqlc.narg('trigger_squad_id')::uuid
+              AND NOT EXISTS (
+                  SELECT 1 FROM agent_task_queue active
+                  WHERE active.issue_id = t.issue_id AND active.agent_id = t.agent_id
+                    AND active.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@new_trigger_comment_id::uuid)
+                    AND active.status IN ('dispatched', 'running', 'waiting_local_directory')
+              ))
       )
       AND (
           (t.status = 'queued'
@@ -1963,7 +1967,10 @@ WHERE id = (
            AND t.rerun_of_task_id IS NULL
            AND COALESCE(t.trigger_evidence_kind, 'comment') IN ('comment', 'issue_assignment'))
           OR (t.status = 'deferred'
-              AND t.context->>'channel_issue_media_pending' = 'true'
+              AND (t.context->>'channel_issue_media_pending' = 'true'
+                   OR (t.context->>'issue_queue_wait' = 'true'
+                       AND t.trigger_evidence_kind = 'comment'
+                       AND t.retry_of_task_id IS NULL AND t.rerun_of_task_id IS NULL))
               AND t.comment_thread_id IS NOT DISTINCT FROM comment_thread_root_id(@new_trigger_comment_id::uuid))
       )
       -- Head-scoped (TEN-356, #5914): never fold across HEADs. A losing insert can
@@ -1974,7 +1981,7 @@ WHERE id = (
           COALESCE(sqlc.narg('head_sha')::text, '') = ''
           OR t.context->>'head_sha' = sqlc.narg('head_sha')::text
       )
-    ORDER BY t.created_at DESC
+    ORDER BY (t.status = 'queued') DESC, t.created_at DESC
     LIMIT 1
     FOR UPDATE
 )

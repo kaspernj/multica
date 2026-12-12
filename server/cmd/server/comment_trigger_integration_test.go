@@ -551,6 +551,7 @@ func TestConcurrentCommentTriggersShareQueuedLeg(t *testing.T) {
 		authRequest(t, "DELETE", "/api/issues/"+issueID, nil).Body.Close()
 	})
 
+	root := postComment(t, issueID, "Shared thread", nil)
 	start := make(chan struct{})
 	type response struct {
 		id  string
@@ -559,8 +560,9 @@ func TestConcurrentCommentTriggersShareQueuedLeg(t *testing.T) {
 	results := make(chan response, 2)
 	for _, instruction := range []string{"First result", "Second result"} {
 		payload, err := json.Marshal(map[string]string{
-			"type":    "comment",
-			"content": fmt.Sprintf("[@Agent](mention://agent/%s) %s", agentID, instruction),
+			"type":      "comment",
+			"parent_id": root,
+			"content":   fmt.Sprintf("[@Agent](mention://agent/%s) %s", agentID, instruction),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -605,9 +607,9 @@ func TestConcurrentCommentTriggersShareQueuedLeg(t *testing.T) {
 	}
 }
 
-func TestCommentTriggersCoalesceAcrossThreads(t *testing.T) {
+func TestCommentTriggersCoalesceWithinThread(t *testing.T) {
 	agentID := getAgentID(t)
-	issueID := createIssueAssignedToAgent(t, "Issue-wide queued comment merge", agentID)
+	issueID := createIssueAssignedToAgent(t, "Thread-scoped queued comment merge", agentID)
 	t.Cleanup(func() {
 		clearTasks(t, issueID)
 		authRequest(t, "DELETE", "/api/issues/"+issueID, nil).Body.Close()
@@ -617,7 +619,7 @@ func TestCommentTriggersCoalesceAcrossThreads(t *testing.T) {
 	}
 	mention := fmt.Sprintf("[@Agent](mention://agent/%s) ", agentID)
 	first := postComment(t, issueID, mention+"Check the first result", nil)
-	second := postComment(t, issueID, mention+"Check the second result", nil)
+	second := postComment(t, issueID, mention+"Check the second result", &first)
 	if n := countPendingTasksForAgent(t, issueID, agentID); n != 1 {
 		t.Fatalf("expected one queued task, got %d", n)
 	}
