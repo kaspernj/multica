@@ -21,9 +21,10 @@ import (
 )
 
 var (
-	rampwaySlug        = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-	rampwayRevision    = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	errRampwayConflict = errors.New("conflicting Rampway completion association")
+	rampwaySlug             = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	rampwayRevision         = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	errRampwayConflict      = errors.New("conflicting Rampway completion association")
+	errRampwayWorkspaceGone = errors.New("Rampway completion workspace unavailable")
 )
 
 type rampwayCompletionScope struct {
@@ -134,6 +135,8 @@ func (h *Handler) rampwayCompletionEndpoint(scopes map[string]rampwayCompletionS
 
 		if err := h.recordRampwayCompletion(r, name, scope, input, event, body); err != nil {
 			switch {
+			case errors.Is(err, errRampwayWorkspaceGone):
+				http.NotFound(w, r)
 			case errors.Is(err, errRampwayConflict):
 				http.Error(w, "Conflicting deployment association", http.StatusConflict)
 			case errors.Is(err, service.ErrRampwayCompletionOwner):
@@ -167,6 +170,17 @@ func (h *Handler) recordRampwayCompletion(r *http.Request, name string, scope ra
 	}
 	defer tx.Rollback(ctx)
 
+	q := h.Queries.WithTx(tx)
+	if err := q.LockWorkspaceRampwayCompletionWriter(ctx, scope.WorkspaceID); err != nil {
+		return err
+	}
+	if _, err := q.GetRampwayCompletionWorkspace(ctx, scope.WorkspaceID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errRampwayWorkspaceGone
+		}
+		return err
+	}
+
 	// A receipt and a binding must observe each other even when both arrive first
 	// on different API replicas. Serialize by immutable mount and run identity.
 	name = scope.storageKey(name)
@@ -175,10 +189,9 @@ func (h *Handler) recordRampwayCompletion(r *http.Request, name string, scope ra
 		return err
 	}
 
-	q := h.Queries.WithTx(tx)
 	if input.SourceTaskID.Valid {
 		inserted, err := q.InsertRampwayCompletionBinding(ctx, db.InsertRampwayCompletionBindingParams{
-			Scope: name, RunID: input.RunID, Revision: input.Revision, SourceTaskID: input.SourceTaskID,
+			WorkspaceID: scope.WorkspaceID, Scope: name, RunID: input.RunID, Revision: input.Revision, SourceTaskID: input.SourceTaskID,
 		})
 		if err != nil {
 			return err
@@ -190,13 +203,13 @@ func (h *Handler) recordRampwayCompletion(r *http.Request, name string, scope ra
 		}
 	} else {
 		inserted, err := q.InsertRampwayCompletionReceipt(ctx, db.InsertRampwayCompletionReceiptParams{
-			Scope: name, EventID: event.ID, RunID: event.RunID, Revision: event.Revision, Body: body,
+			WorkspaceID: scope.WorkspaceID, Scope: name, EventID: event.ID, RunID: event.RunID, Revision: event.Revision, Body: body,
 		})
 		if err != nil {
 			return err
 		}
 		if inserted == 0 {
-			original, err := q.GetRampwayCompletionReceiptBody(ctx, db.GetRampwayCompletionReceiptBodyParams{Scope: name, EventID: event.ID})
+			original, err := q.GetRampwayCompletionReceiptBody(ctx, db.GetRampwayCompletionReceiptBodyParams{WorkspaceID: scope.WorkspaceID, Scope: name, EventID: event.ID})
 			if err != nil {
 				return err
 			}
@@ -206,7 +219,7 @@ func (h *Handler) recordRampwayCompletion(r *http.Request, name string, scope ra
 		}
 	}
 
-	binding, err := q.GetRampwayCompletionBinding(ctx, db.GetRampwayCompletionBindingParams{Scope: name, RunID: input.RunID})
+	binding, err := q.GetRampwayCompletionBinding(ctx, db.GetRampwayCompletionBindingParams{WorkspaceID: scope.WorkspaceID, Scope: name, RunID: input.RunID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return tx.Commit(ctx)
 	}
@@ -221,7 +234,7 @@ func (h *Handler) recordRampwayCompletion(r *http.Request, name string, scope ra
 	}
 
 	receipt, err := q.FindRampwayCompletionReceipt(ctx, db.FindRampwayCompletionReceiptParams{
-		Scope: name, RunID: input.RunID, Revision: binding.Revision,
+		WorkspaceID: scope.WorkspaceID, Scope: name, RunID: input.RunID, Revision: binding.Revision,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return tx.Commit(ctx)
@@ -243,7 +256,7 @@ func (h *Handler) recordRampwayCompletion(r *http.Request, name string, scope ra
 		return err
 	}
 	if err := q.AttachRampwayContinuationTask(ctx, db.AttachRampwayContinuationTaskParams{
-		Scope: name, RunID: input.RunID, ContinuationTaskID: task.ID,
+		WorkspaceID: scope.WorkspaceID, Scope: name, RunID: input.RunID, ContinuationTaskID: task.ID,
 	}); err != nil {
 		return err
 	}

@@ -47,6 +47,10 @@ matching project, stage, run ID and requested revision, and records the receipt
 ID and original task ID in the issue run. Redelivery preserves a single
 continuation for each bound run.
 
+Workspace deletion removes its receipts, including deliveries that never bound,
+then its bindings before deleting the linked tasks. A stale webhook configuration
+receives HTTP 404 after that workspace has been deleted.
+
 During rollout, confirm the emitted receipt, bound original task and queued
 continuation once. The continuing owner reads the exact Rampway run and active
 revision and runs the scoped live smoke checks.
