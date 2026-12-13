@@ -1,14 +1,33 @@
-import { useState } from "react";
+import { useState, type ComponentProps } from "react";
 import { fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Calendar } from "@multica/ui/components/ui/calendar";
 import { renderWithI18n } from "../../test/i18n";
 import { InboxSnoozeMenu } from "./inbox-snooze-menu";
 
 const onSnooze = vi.fn();
 
+// The production wrapper keeps the date library out of the import graph, so a
+// cold suite pays the Calendar module's load inside the per-test budget:
+// measured 4.3 s on a quiet runner — over the 5 s deadline once render and
+// queries join, and always over it under CI load. This suite pins the snooze
+// menu's behaviour, not the lazy loading, which the ui package's own
+// lazy-calendar spec covers: render the real Calendar synchronously instead,
+// so calendar readiness is deterministic and production keeps its lazy
+// loading.
+vi.mock("@multica/ui/components/ui/lazy-calendar", async () => {
+  const { Calendar: RealCalendar } = await import("@multica/ui/components/ui/calendar");
+  return {
+    LazyCalendar: (props: ComponentProps<typeof Calendar>) => (
+      <RealCalendar {...props} />
+    ),
+  };
+});
+
 async function findDay(date: Date): Promise<HTMLElement> {
   await screen.findByText("Pick a date and time");
-  // The calendar loads lazily, which can take a while on a busy test run.
+  // The mocked calendar renders synchronously, so the day is present on the
+  // first poll; the wait only guards the menu-to-picker swap.
   return vi.waitUntil(
     () => document.querySelector<HTMLElement>(`button[data-day="${date.toLocaleDateString()}"]`),
     { timeout: 10_000 },
@@ -34,8 +53,7 @@ function Harness({ initialOpen = true }: { initialOpen?: boolean }) {
 
 describe("InboxSnoozeMenu", () => {
   beforeEach(() => {
-    // Monday, November 16, 14:20 local. Only the clock is faked, so the lazy
-    // calendar still loads.
+    // Monday, November 16, 14:20 local. Only the clock is faked.
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(2026, 10, 16, 14, 20));
     onSnooze.mockReset();
