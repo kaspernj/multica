@@ -135,7 +135,12 @@ func (f *chatWakeupFixture) turn(t *testing.T, w db.ChatWakeup) (db.AgentTaskQue
 
 func (f *chatWakeupFixture) dueNow(t *testing.T, id pgtype.UUID) {
 	t.Helper()
-	f.fx.Exec(t, "UPDATE chat_wakeup SET next_eval_at = now() - interval '1 second' WHERE id = $1", util.UUIDToString(id))
+	// The service decides due-ness against its injected clock, so aging the
+	// wakeup on PostgreSQL's wall clock only works while the two clocks agree.
+	// Once the test has done slow database work the wall clock drifts past the
+	// injected one and the wakeup reads as not-yet-due; age it on the clock the
+	// service actually reads instead.
+	f.fx.Exec(t, "UPDATE chat_wakeup SET next_eval_at = $1 WHERE id = $2", f.clock.Add(-time.Second), util.UUIDToString(id))
 }
 
 func TestChatWakeupReminderStartsTurnInConversation(t *testing.T) {
