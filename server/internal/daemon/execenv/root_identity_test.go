@@ -382,3 +382,90 @@ func TestValidateTaskRootRecordErrorsNameTheRecordDir(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectTaskRootRefs(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	const taskID = "5c57b65b-ee7a-4603-a72d-b659c34a1dc3"
+	frozen, err := ResolveRootDir(pruneParams(root, taskID))
+	if err != nil {
+		t.Fatalf("ResolveRootDir: %v", err)
+	}
+
+	refs, err := CollectTaskRootRefs(root)
+	if err != nil {
+		t.Fatalf("CollectTaskRootRefs: %v", err)
+	}
+	relative, err := filepath.Rel(root, frozen)
+	if err != nil {
+		t.Fatalf("rel: %v", err)
+	}
+	ref, ok := refs[relative]
+	if !ok {
+		t.Fatalf("refs = %v, want an entry for %q", refs, relative)
+	}
+	if ref.WorkspaceID != pruneWorkspaceID || ref.TaskID != taskID {
+		t.Fatalf("ref = %+v, want the record's identity", ref)
+	}
+}
+
+func TestCollectTaskRootRefsSkipsWhatItCannotVouchFor(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	// A missing index is not an error: nothing is attributable through it yet.
+	refs, err := CollectTaskRootRefs(root)
+	if err != nil || len(refs) != 0 {
+		t.Fatalf("CollectTaskRootRefs on a missing index = %v, %v; want empty, nil", refs, err)
+	}
+
+	const taskID = "5c57b65b-ee7a-4603-a72d-b659c34a1dc3"
+	frozen, err := ResolveRootDir(pruneParams(root, taskID))
+	if err != nil {
+		t.Fatalf("ResolveRootDir: %v", err)
+	}
+	indexDir := filepath.Join(root, taskRootIndexDir)
+
+	// A pending entry never became authoritative for any task.
+	pending := filepath.Join(indexDir, taskRootPendingPrefix+"stale")
+	if err := os.MkdirAll(pending, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pending, taskRootRecordFile), []byte(`{"workspace_id":"x","task_id":"y","relative_path":"a/b"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// A record that does not decode, and one whose relative path is outside
+	// the stable identity, must not become attribution.
+	broken := filepath.Join(indexDir, "brokenrecord0000000")
+	if err := os.MkdirAll(broken, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(broken, taskRootRecordFile), []byte(`{not json`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsider := filepath.Join(indexDir, "outsider00000000000")
+	if err := os.MkdirAll(outsider, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsider, taskRootRecordFile),
+		[]byte(`{"workspace_id":"unrelated","task_id":"unrelated","relative_path":"unrelated-dir/unrelated-task"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	refs, err = CollectTaskRootRefs(root)
+	if err != nil {
+		t.Fatalf("CollectTaskRootRefs: %v", err)
+	}
+	relative, err := filepath.Rel(root, frozen)
+	if err != nil {
+		t.Fatalf("rel: %v", err)
+	}
+	if len(refs) != 1 {
+		t.Fatalf("refs = %v, want exactly the one authoritative record", refs)
+	}
+	if _, ok := refs[relative]; !ok {
+		t.Fatalf("refs = %v, want the record for %q", refs, relative)
+	}
+}

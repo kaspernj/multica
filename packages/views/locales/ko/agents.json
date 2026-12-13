@@ -856,6 +856,8 @@
     "cancelled_by_actor": "{{name}}이(가) 취소함",
     "reasons": {
       "queued_expired": "대기열에서 만료됨",
+      "issue_closed": "태스크가 종료되어 취소됨",
+      "superseded_by_newer_run": "더 새로운 실행으로 대체됨",
       "runtime_offline": "데몬 오프라인",
       "runtime_reconnect_timeout": "데몬이 제시간에 다시 연결되지 않음",
       "runtime_recovery": "데몬 재시작됨",

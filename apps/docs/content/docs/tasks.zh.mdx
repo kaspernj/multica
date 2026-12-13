@@ -111,6 +111,16 @@ import { RunLifecycleDemo } from "@/components/demos/run-lifecycle-demo";
 | `agent_blocked` | 智能体主动报告无法继续 | 按它在评论中的说明补充信息 |
 | `api_invalid_request` | 平台 API 拒绝了非法请求 | 重试；反复出现时报告问题 |
 | `codex_semantic_inactivity` | Codex 长时间无有效输出被判停滞 | 重试，或调整 Codex 停滞超时 |
+| `issue_closed` | 这次运行开始前，任务已进入终结状态（已完成或已取消），同一事务把它取消 | 无需处理；如果工作仍需要，重新打开任务或发起新的运行 |
+| `superseded_by_newer_run` | 同一智能体在同一任务上较新的一次运行已经完成，这次排队运行随该次完成一并被取消。校验的只有评论输入——由[任务唤醒](/issue-wakeups)触发的运行把指示写在交接说明里，这一点并不校验 | 确认完成的那次运行是否处理了这次运行的事项，若有遗漏请重新发起运行 |
+| `runtime_access_denied` | 交付这次运行时私有运行时拒绝了该智能体——智能体与运行时的所有者不同，或其中之一没有所有者——智能体进程从未启动 | 将该运行时设为公开，或把智能体绑定到其所有者可用的运行时；见[守护进程与运行时](/daemon-runtimes)。不会自动重试 |
+| `runtime_access_revoked` | 运行时的所有者撤回了工作区访问，其他成员在该运行时上的运行被取消，其智能体也被解绑 | 先把智能体绑定到你可以使用的运行时，再发起新的运行；见[守护进程与运行时](/daemon-runtimes) |
+| `runtime_reconnect_timeout` | 一次自动重试等满了整个重连宽限期，而那个运行时始终没有恢复在线 | 先让运行时恢复在线，再手动重试；不会自动重试 |
+| `skill_bundle_unavailable` | 守护进程在准备这次运行时无法下载智能体的 skill 包，因此智能体进程从未启动 | 会自动重试；已经下载的包留在缓存中，每次尝试都会向前推进。若反复出现，检查那台机器到 Multica 服务端的连接，包括代理设置 |
+| `runtime_cli_timeout` | 守护进程在准备这次运行时调用的本机运行时 CLI 未在其时限内响应——目前是本机 OpenClaw 配置发现——因此智能体进程从未启动，也没有联系任何模型提供商 | 不会自动重试：卡顿发生在本地，重试只会重新付出同样的等待。调大 [`MULTICA_OPENCLAW_CLI_TIMEOUT`](/environment-variables#守护进程配置)，或让该 CLI 更快 |
+| `invalid_task_identity` | 守护进程拒绝了一个已领取的任务，因为它的智能体身份不再吻合：智能体换到了另一个运行时，记录缺失或与领取内容矛盾，或背后的[任务唤醒](/issue-wakeups)失去了授权 | 先看原始错误判断属于哪种情况。换了运行时直接重试即可；真正的身份不一致需要先修正智能体或唤醒 |
+| `cleanup_unconfirmed` | 运行已结束，但守护进程无法确认智能体的后台进程已经退出 | 检查那台机器上仍在运行的进程，然后手动重新运行任务；手动运行成功后会解除阻塞。从不自动重试；见[环境变量](/environment-variables#守护进程配置) |
+| `cleanup_blocked` | 新的运行被拒绝，因为该运行时上同一智能体早先的运行留下了未确认的进程清理 | 清理残留进程，然后手动重新运行被阻塞的任务；见[环境变量](/environment-variables#守护进程配置) |
 
 </Tab>
 <Tab value="工具侧（agent_error.*）" id="agent-error-reasons">

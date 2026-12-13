@@ -1004,6 +1004,8 @@
     "cancelled_by_actor": "Cancelada por {{name}}",
     "reasons": {
       "queued_expired": "Caducó en cola",
+      "issue_closed": "Cancelada al cerrarse la tarea",
+      "superseded_by_newer_run": "Sustituida por una ejecución más reciente",
       "runtime_offline": "Daemon desconectado",
       "runtime_reconnect_timeout": "El daemon no se reconectó a tiempo",
       "runtime_recovery": "El daemon se reinició",

@@ -58,6 +58,12 @@ const REASON_CLASS: Record<string, FailureClass> = {
   runtime_offline: "runtime",
   runtime_recovery: "runtime",
   queued_expired: "runtime",
+  // STOE-3000: the platform retired an unstarted run — its card reached a
+  // terminal status, or a newer run of the same (issue, agent) overtook it.
+  // Not a broken run and nothing to fix, so "other" alongside the other
+  // cancellations (`manual`); the label below is what makes the row legible.
+  issue_closed: "other",
+  superseded_by_newer_run: "other",
   "agent_error.runtime_missing_executable": "runtime",
   "agent_error.runtime_version_unsupported": "runtime",
   // The daemon could not fetch the agent's skills from the control plane, so

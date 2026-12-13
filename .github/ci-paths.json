@@ -26,7 +26,8 @@
     ".github/workflows/ci.yml",
     ".github/ci-paths.json",
     "scripts/ci-scope.mjs",
-    "scripts/ci-scope.test.mjs"
+    "scripts/ci-scope.test.mjs",
+    "server/pkg/taskfailure/failure.go"
   ],
   "backend": [
     "server/**",

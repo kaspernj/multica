@@ -702,7 +702,10 @@ wait "$tree_root" 2>/dev/null || true
 # backend's URL; that profile holds the pid a retried destroy needs.
 desktop_profile_dir="$MULTICA_DEV_PROFILES_HOME/desktop-localhost-18080"
 mkdir -p "$desktop_profile_dir"
-desktop_daemon="$(sleep 60 > /dev/null 2>&1 & printf '%s' "$!")"
+# A direct background child, not $(sleep 60 & printf %s $!): the subshell exits
+# and orphans the sleep to an init that never reaps it inside an init-less build
+# container, and the confirmed-stop poll below then spins on the zombie forever.
+sleep 60 > /dev/null 2>&1 & desktop_daemon=$!
 printf '%s\n' "$desktop_daemon" > "$desktop_profile_dir/daemon.pid"
 fake_checkout="$tmp_dir/fake-checkout"
 stop_mode="$tmp_dir/daemon-stop-mode"
