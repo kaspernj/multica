@@ -371,6 +371,9 @@ func TestDimCleanupKillsHangingChild(t *testing.T) {
 		if err := proc.Signal(syscall.Signal(0)); err != nil {
 			return // process is gone
 		}
+		if exitedUnreaped(childPid) {
+			return // killed but unreaped — a zombie holds nothing
+		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("descendant PID %d is still alive after cleanup: process group was not reaped", childPid)

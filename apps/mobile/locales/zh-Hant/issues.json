@@ -271,6 +271,10 @@
       "completed": "執行成功",
       "failed": "執行失敗",
       "cancelled": "已取消"
+    },
+    "failure_reason": {
+      "issue_closed": "任務已結束",
+      "superseded_by_newer_run": "已被更新的執行取代"
     }
   },
   "header_filter": "篩選",

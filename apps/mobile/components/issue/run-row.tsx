@@ -17,7 +17,7 @@ import { Text } from "@/components/ui/text";
 import { ActorAvatar } from "@/components/ui/actor-avatar";
 import { RunCancelButton } from "./run-cancel-button";
 import { useActorLookup } from "@/data/use-actor-name";
-import { runFailureBadgeLabel } from "@/lib/run-failure-badge";
+import { runFailureBadgeLabel, runCancellationBadgeKey } from "@/lib/run-failure-badge";
 import { timeAgo } from "@/lib/time-ago";
 import { useT } from "@/lib/i18n";
 import { isCancellableRunStatus, runTranscriptRoute } from "@/lib/run-transcript";
@@ -95,21 +95,37 @@ export function RunRow({ task, issueId }: Props) {
   );
 }
 
-function StatusBadge({ task }: { task: AgentTask }) {
+/**
+ * Exported so the node-only mobile vitest lane can assert the badge this row
+ * actually renders (it calls component functions directly instead of mounting
+ * a renderer). Not part of the row's public surface.
+ */
+export function StatusBadge({ task }: { task: AgentTask }) {
   const { t } = useT("issues");
   const label = t(`runs.status.${task.status}`);
   const cls = STATUS_CLASS[task.status] ?? "text-muted-foreground";
-  // For failed tasks, surface the failure_reason inline so users don't have
-  // to drill in. Missing / empty / unrecognised stays as just "Failed".
-  if (task.status === "failed") {
-    const reasonLabel = runFailureBadgeLabel(task.failure_reason);
-    if (reasonLabel) {
-      return (
-        <Text className={`text-xs ${cls}`}>
-          {label} · {reasonLabel}
-        </Text>
-      );
-    }
+  // Surface the recorded reason inline so users don't have to drill in.
+  // `cancelled` has its own allowlist: the STOE-3000 reasons land on a
+  // cancelled row, so reading only `failed` left them showing the bare status
+  // word. The cancellation copy comes from the `issues` bundle rather than the
+  // English badge map, because the status word next to it is translated.
+  // Missing / empty / unrecognised stays as just the status word.
+  const cancellationKey =
+    task.status === "cancelled"
+      ? runCancellationBadgeKey(task.failure_reason)
+      : undefined;
+  const reasonLabel =
+    task.status === "failed"
+      ? runFailureBadgeLabel(task.failure_reason)
+      : cancellationKey
+        ? t(cancellationKey)
+        : undefined;
+  if (reasonLabel) {
+    return (
+      <Text className={`text-xs ${cls}`}>
+        {label} · {reasonLabel}
+      </Text>
+    );
   }
   return <Text className={`text-xs ${cls}`}>{label}</Text>;
 }
