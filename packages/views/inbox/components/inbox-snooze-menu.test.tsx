@@ -25,13 +25,15 @@ vi.mock("@multica/ui/components/ui/lazy-calendar", async () => {
 });
 
 async function findDay(date: Date): Promise<HTMLElement> {
-  await screen.findByText("Pick a date and time");
-  // The mocked calendar renders synchronously, so the day is present on the
-  // first poll; the wait only guards the menu-to-picker swap.
-  return vi.waitUntil(
-    () => document.querySelector<HTMLElement>(`button[data-day="${date.toLocaleDateString()}"]`),
-    { timeout: 10_000 },
-  );
+  // The mocked calendar renders synchronously with the menu-to-picker swap,
+  // so once the grid is visible the day button is already in the DOM: the
+  // query is synchronous and needs no custom timeout.
+  await screen.findByRole("grid");
+  const day = document.querySelector<HTMLElement>(`button[data-day="${date.toLocaleDateString()}"]`);
+  if (!day) {
+    throw new Error(`No calendar day button for ${date.toLocaleDateString()}`);
+  }
+  return day;
 }
 
 function Harness({ initialOpen = true }: { initialOpen?: boolean }) {
