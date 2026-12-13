@@ -11,15 +11,25 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 func TestIssueWakeupBusyRuleDoesNotBlockOtherWorkspace(t *testing.T) {
+	// Sibling packages install row-scoped fault triggers with CREATE/DROP
+	// TRIGGER on the shared agent_task_queue. That DDL queues a relation lock
+	// behind this test's blocker even when its WHEN clause targets one row, and
+	// a queued DDL parks the unrelated dispatch's INSERT behind it, so one pass
+	// on the shared pool transiently reads "unrelated rule not dispatched: 0".
+	// Run on a dedicated database instead — the isolation pattern
+	// task_claim_trigger_test.go uses for trigger DDL — so no sibling DDL can
+	// reach this test and the single-pass assertion stays deterministic.
+	iso := testutil.IsolatedDB(t, sharedTestPool(t).Config().ConnString())
 	for _, lock := range []string{"issue", "rule", "task", "workspace"} {
 		t.Run(lock, func(t *testing.T) {
-			f, s, issue, agent := wakeFixture(t)
-			other, _, otherIssue, otherAgent := wakeFixture(t)
+			f, s, issue, agent := wakeFixtureOnPool(t, iso)
+			other, _, otherIssue, otherAgent := wakeFixtureOnPool(t, iso)
 			first := wakeCreate(t, f, s, issue, WakeupInput{AgentID: agent, Kind: "event", Mode: "continuous", EventTypes: []string{"comment.created"}, Instruction: "first"})
 			second := wakeCreate(t, other, s, otherIssue, WakeupInput{AgentID: otherAgent, Kind: "event", EventTypes: []string{"comment.created"}, Instruction: "second"})
 			f.Comment(t, util.UUIDToString(issue), "first")
@@ -27,6 +37,11 @@ func TestIssueWakeupBusyRuleDoesNotBlockOtherWorkspace(t *testing.T) {
 			f.Comment(t, util.UUIDToString(issue), "more")
 			other.Comment(t, util.UUIDToString(otherIssue), "other workspace")
 			f.Exec(t, "UPDATE issue_wakeup SET updated_at=now()-interval '1 day' WHERE id=$1", first.ID)
+			holder, err := f.Pool.Begin(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer holder.Rollback(context.Background())
 			var sql string
 			var key any
 			switch lock {
@@ -43,47 +58,24 @@ func TestIssueWakeupBusyRuleDoesNotBlockOtherWorkspace(t *testing.T) {
 			case "workspace":
 				sql, key = "SELECT id FROM workspace WHERE id=$1 FOR UPDATE", f.WorkspaceID
 			}
-			// One pass can transiently lose the unrelated dispatch to contention
-			// it does not own: a sibling package's trigger DDL on agent_task_queue
-			// queues an exclusive table lock behind the holder, and dispatch's 50ms
-			// lock timeout turns that wait into a failed dispatch. Production
-			// absorbs the same failure by repeating passes — a failed dispatch
-			// rolls back with its inputs pending — so retry the pass until the
-			// unrelated rule lands. The blocker is released before each read: a
-			// queued DDL would otherwise block a read taken while the holder is
-			// still open, and no retry outlives the blocker's window.
-			deadline := time.Now().Add(20 * time.Second)
-			dispatched := 0
-			for {
-				holder, err := f.Pool.Begin(context.Background())
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err = holder.Exec(context.Background(), sql, key); err != nil {
-					_ = holder.Rollback(context.Background())
-					t.Fatal(err)
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				err = s.TickWorkspaces(ctx, parseTestUUID(t, f.WorkspaceID), parseTestUUID(t, other.WorkspaceID))
-				expired := ctx.Err() != nil
-				cancel()
-				if err == nil || expired {
-					_ = holder.Rollback(context.Background())
-					if err == nil {
-						t.Fatal("expected busy-rule diagnostic")
-					}
-					t.Fatal("busy rule consumed batch deadline")
-				}
-				if err = holder.Rollback(context.Background()); err != nil {
-					t.Fatal(err)
-				}
-				dispatched = other.Count(t, "SELECT count(*) FROM agent_task_queue WHERE context->>'wakeup_id'=$1", util.UUIDToString(second.ID))
-				if dispatched == 1 || !time.Now().Before(deadline) {
-					break
-				}
+			if _, err = holder.Exec(context.Background(), sql, key); err != nil {
+				t.Fatal(err)
 			}
-			if dispatched != 1 {
-				t.Fatalf("unrelated rule not dispatched: %d", dispatched)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err = s.TickWorkspaces(ctx, parseTestUUID(t, f.WorkspaceID), parseTestUUID(t, other.WorkspaceID)); err == nil {
+				t.Fatal("expected busy-rule diagnostic")
+			}
+			if ctx.Err() != nil {
+				t.Fatal("busy rule consumed batch deadline")
+			}
+			// The blocker is only needed during TickWorkspaces. Release it before
+			// reading through another connection so the read never waits on it.
+			if err := holder.Rollback(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := other.Count(t, "SELECT count(*) FROM agent_task_queue WHERE context->>'wakeup_id'=$1", util.UUIDToString(second.ID)); got != 1 {
+				t.Fatalf("unrelated rule not dispatched: %d", got)
 			}
 			if got := f.Count(t, "SELECT count(*) FROM issue_wakeup_receipt WHERE wakeup_id=$1 AND processed_at IS NULL", first.ID); got != 1 {
 				t.Fatalf("busy rule lost pending evidence: %d", got)
