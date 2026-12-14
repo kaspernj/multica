@@ -12,10 +12,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // FIXME(test-integration): Exercises PostgreSQL interrupted concurrent builds and
-// the production migration hooks; requires the isolated test database.
+// the production migration hooks; requires a dedicated test database (the role
+// must have CREATEDB).
 func TestTypingCleanupRepairsInterruptedIndexes(t *testing.T) {
 	versions := []string{
 		"565_channel_typing_cleanup",
@@ -31,6 +33,13 @@ func TestTypingCleanupRepairsInterruptedIndexes(t *testing.T) {
 	for i, version := range versions {
 		files[i] = filepath.Join("..", "..", "migrations", version+".up.sql")
 	}
+	// CREATE INDEX CONCURRENTLY waits for every older transaction in its
+	// database, not just its own schema. The CI backend suite runs sibling
+	// packages concurrently against the shared database, and their
+	// transactions stall the scenario's concurrent builds for as long as
+	// they run; a dedicated database has no sibling sessions, so the waits
+	// stay bounded and the fixed budgets below stay meaningful.
+	dbName := createIsolatedTestDatabase(t)
 	for i, index := range []string{
 		"channel_typing_reaction_id_idx",
 		"channel_typing_reaction_retry_idx",
@@ -46,7 +55,7 @@ func TestTypingCleanupRepairsInterruptedIndexes(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			admin := openTestPool(t)
+			admin := openIsolatedTestPool(t, dbName, "")
 			schema := fmt.Sprintf("typing_index_%d_%d", time.Now().UnixNano(), rand.Uint32())
 			schemaIdent := pgx.Identifier{schema}.Sanitize()
 			if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schemaIdent); err != nil {
@@ -61,7 +70,7 @@ func TestTypingCleanupRepairsInterruptedIndexes(t *testing.T) {
 			})
 			// Scope every connection so the real SQL and production hooks are
 			// exercised unchanged, including their unqualified relation names.
-			pool := openTestPoolWithSearchPath(t, schema)
+			pool := openIsolatedTestPool(t, dbName, schema)
 			if _, err := pool.Exec(ctx, "CREATE TABLE chat_message (id uuid NOT NULL)"); err != nil {
 				t.Fatal(err)
 			}
@@ -154,4 +163,68 @@ func TestTypingCleanupRepairsInterruptedIndexes(t *testing.T) {
 			t.Log("interrupted INVALID index dropped and rebuilt; all migrations recorded; valid retry preserves index")
 		})
 	}
+}
+
+// createIsolatedTestDatabase creates an empty database on the test server and
+// returns its name. The scenario's CREATE INDEX CONCURRENTLY builds wait for
+// every older transaction in their database, not just their own schema; the
+// CI backend suite runs sibling packages concurrently against the shared test
+// database, and their transactions stall the builds for as long as they run.
+// A dedicated database has no sibling sessions, so those waits stay bounded.
+// template0 keeps the database empty even when the shared database holds
+// active fixtures from other packages. The role must have CREATEDB. Cleanup
+// drops the database after every pool that used it has closed.
+func createIsolatedTestDatabase(t *testing.T) string {
+	t.Helper()
+	dbURL := testDatabaseURL()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		t.Skipf("could not connect to %s: %v", dbURL, err)
+	}
+	name := fmt.Sprintf("typing_idx_%d_%d", time.Now().UnixNano(), rand.Uint32())
+	ident := pgx.Identifier{name}.Sanitize()
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+ident+" TEMPLATE template0"); err != nil {
+		admin.Close(context.Background())
+		t.Fatalf("create isolated test database %s: %v", name, err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanupCancel()
+		if _, err := admin.Exec(cleanupCtx, "DROP DATABASE "+ident+" WITH (FORCE)"); err != nil {
+			t.Errorf("drop isolated test database %s: %v", name, err)
+		}
+		if err := admin.Close(cleanupCtx); err != nil {
+			t.Errorf("close isolated database admin connection: %v", err)
+		}
+	})
+	return name
+}
+
+// openIsolatedTestPool opens a pool against the dedicated test database. The
+// search path pins unqualified relation names to the scenario schema so the
+// real migration SQL and production hooks run unchanged.
+func openIsolatedTestPool(t *testing.T, dbName, searchPath string) *pgxpool.Pool {
+	t.Helper()
+	config, err := pgxpool.ParseConfig(testDatabaseURL())
+	if err != nil {
+		t.Fatalf("parse test database URL: %v", err)
+	}
+	config.ConnConfig.Database = dbName
+	if searchPath != "" {
+		config.ConnConfig.RuntimeParams["search_path"] = searchPath
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatalf("open isolated test pool: %v", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		t.Fatalf("ping isolated test pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
 }

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -44,7 +45,14 @@ type principalFixture struct {
 
 func newPrincipalFixture(t *testing.T) (principalFixture, string) {
 	t.Helper()
-	pool := newResolveOriginatorPool(t)
+	return newPrincipalFixtureOnPool(t, newResolveOriginatorPool(t))
+}
+
+// newPrincipalFixtureOnPool builds the same fixture on an explicitly supplied
+// pool. Isolation-sensitive tests pass a dedicated database so a sibling
+// package's interleaving DDL or writers cannot reach their rows or locks.
+func newPrincipalFixtureOnPool(t *testing.T, pool *pgxpool.Pool) (principalFixture, string) {
+	t.Helper()
 	q := db.New(pool)
 
 	// Bootstrap: Fixture.User and Fixture.Workspace do not read the fixture's own
