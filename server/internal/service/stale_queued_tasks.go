@@ -47,8 +47,12 @@ func cancelUnstartedTasksForTerminalIssue(ctx context.Context, q *db.Queries, is
 // instructions to the thread, and reconcileCommentsOnCompletion cannot repay
 // them — its replay window starts at the finished run's creation time, so an
 // older comment is outside it and cancelling the row would silently lose a
-// member's instruction. Rows that carry no comment input at all (an assignment
-// or rerun promise) are the ones a newer completed pass genuinely replaces, and
+// member's instruction. A wakeup-backed row is excluded outright for the same
+// reason in a sharper form: its instruction rides in handoff_note and context,
+// not in a comment id, so a mirror wake with no trigger comment satisfies the
+// receipt fence vacuously and would be cancelled without any run ever reading
+// it. Rows that carry no comment input and no wakeup context (an assignment or
+// rerun promise) are the ones a newer completed pass genuinely replaces, and
 // those are exactly what the fence keeps.
 //
 // It runs inside the completing run's transaction so the completion and the
