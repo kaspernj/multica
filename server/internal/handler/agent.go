@@ -3054,6 +3054,12 @@ func (h *Handler) ListAgentTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	for i, t := range tasks {
 		resp[i] = taskToResponse(t, workspaceID)
+		// This endpoint pages by the (created_at, id) tuple, so the row that
+		// ends a page is the cursor boundary. Second-precision formatting makes
+		// a cursor rebuilt from that row earlier than the row itself, silently
+		// skipping every other row created inside the same second; the row must
+		// carry the same precision as the cursor minted from it.
+		resp[i].CreatedAt = timestampToNanoString(t.CreatedAt)
 		if includeUsage {
 			taskIDs[i] = t.ID
 		}
