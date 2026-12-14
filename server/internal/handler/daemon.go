@@ -4784,9 +4784,10 @@ func (h *Handler) StartTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Capabilities []string `json:"capabilities"`
-		RuntimeID    string   `json:"runtime_id"`
-		DispatchedAt string   `json:"dispatched_at"`
+		Capabilities []string         `json:"capabilities"`
+		RuntimeID    string           `json:"runtime_id"`
+		DispatchedAt string           `json:"dispatched_at"`
+		RunBudget    *agent.RunBudget `json:"run_budget"`
 	}
 	if r.ContentLength != 0 {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -4848,6 +4849,25 @@ func (h *Handler) StartTask(w http.ResponseWriter, r *http.Request) {
 		Supplement:     slices.Contains(req.Capabilities, protocol.DaemonCapabilityTaskSupplementV1),
 		ProcessCleanup: slices.Contains(req.Capabilities, protocol.DaemonCapabilityPiProcessCleanupV1) || slices.Contains(req.Capabilities, protocol.DaemonCapabilityMuseAppProcessCleanupV1),
 	}
+	if req.RunBudget == nil {
+		req.RunBudget = &agent.RunBudget{NoProgressSeconds: 1800}
+	}
+	const maxRunBudgetCount = int64(1_000_000_000)
+	const maxRunBudgetSeconds = int64(365 * 24 * 60 * 60)
+	if req.RunBudget.MaxTurns < 0 || req.RunBudget.MaxTurns > maxRunBudgetCount ||
+		req.RunBudget.MaxToolCalls < 0 || req.RunBudget.MaxToolCalls > maxRunBudgetCount ||
+		req.RunBudget.MaxTokens < 0 || req.RunBudget.MaxTokens > maxRunBudgetCount ||
+		req.RunBudget.NoProgressSeconds < 0 || req.RunBudget.NoProgressSeconds > maxRunBudgetSeconds ||
+		req.RunBudget.DeadlineSeconds < 0 || req.RunBudget.DeadlineSeconds > maxRunBudgetSeconds {
+		writeError(w, http.StatusBadRequest, "run budget values are outside supported limits")
+		return
+	}
+	runBudgetJSON, marshalErr := json.Marshal(req.RunBudget)
+	if marshalErr != nil {
+		writeError(w, http.StatusBadRequest, "invalid run budget")
+		return
+	}
+	offered.RunBudget = runBudgetJSON
 	var task *db.AgentTaskQueue
 	var err error
 	if legacy {
