@@ -856,6 +856,8 @@
     "cancelled_by_actor": "{{name}} がキャンセル",
     "reasons": {
       "queued_expired": "キュー内で期限切れになりました",
+      "issue_closed": "課題が終了したためキャンセルされました",
+      "superseded_by_newer_run": "より新しい実行に置き換わりました",
       "runtime_offline": "デーモンがオフライン",
       "runtime_reconnect_timeout": "デーモンが時間内に再接続しませんでした",
       "runtime_recovery": "デーモンが再起動しました",

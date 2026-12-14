@@ -15,7 +15,9 @@ import path from "node:path";
 // monorepo organises vitest suites.
 // The run cancel button, inbox and timeline list have headless
 // callback/prop tests with native modules mocked; these do not verify
-// native rendering.
+// native rendering. `run-row.test.ts` is the same shape and asserts the text
+// the run row's status badge composes — this `include` list is a whitelist, so
+// a co-located test added without a line here never runs at all.
 // App configuration tests also run here to cover native prebuild options
 // across environment variants without loading React Native.
 export default defineConfig({
@@ -32,6 +34,7 @@ export default defineConfig({
       "lib/**/*.test.ts",
       "data/**/*.test.ts",
       "components/issue/run-cancel-button.test.ts",
+      "components/issue/run-row.test.ts",
       "components/inbox/inbox-screen.test.ts",
       "components/issue/timeline-list.test.ts",
     ],

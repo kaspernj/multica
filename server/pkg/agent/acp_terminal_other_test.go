@@ -125,7 +125,9 @@ func TestACPManagedTerminalReleaseTerminatesProcessTreeAfterParentExit(t *testin
 		t.Fatalf("terminal child process %d still exists after terminal/release returned", childPID)
 	}
 	childNeedsCleanup = false
-	if err := syscall.Kill(-processGroupID, 0); !errors.Is(err, syscall.ESRCH) {
+	// The group may linger as unreaped zombies after the release kill; a
+	// zombie holds nothing, so only a live member means the group survived.
+	if err := syscall.Kill(-processGroupID, 0); !errors.Is(err, syscall.ESRCH) && !groupOnlyZombies(processGroupID) {
 		t.Fatalf("process group %d still exists after terminal/release: %v", processGroupID, err)
 	}
 	if _, ok := c.acpTerminalFor(id); ok {
@@ -151,5 +153,8 @@ func waitForACPChildPID(t *testing.T, path string, timeout time.Duration) int {
 }
 
 func processExists(pid int) bool {
-	return syscall.Kill(pid, 0) == nil
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	return !exitedUnreaped(pid)
 }
