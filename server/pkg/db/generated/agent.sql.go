@@ -1461,8 +1461,8 @@ type CancelQueuedTasksSupersededByRunParams struct {
 // run has now completed.
 //
 // ClaimAgentTask serializes on (issue, agent) only against a sibling that has
-// already begun, so one agent can hold several queued rows on one card and a
-// newer row can run to completion while an older one is still claimable. A row
+// already begun. An agent can have one queued row and other deferred rows on
+// the same card; priority can let a newer row complete before an older row. A row
 // that is genuinely dead is already retired by the transition that kills it: a
 // rebind follows the current binding, and a rule revision is bumped only in the
 // transaction that first runs CancelUnstartedWakeupTasks (wakeup.sql:64-67), so
