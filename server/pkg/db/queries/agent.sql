@@ -796,12 +796,15 @@ RETURNING *;
 -- overtaken: the row was created before @newer_task_created_at, and that newer
 -- run has now completed.
 --
--- ClaimAgentTask serializes on (issue, agent) and orders priority then FIFO, so
--- a queued row can only be left behind by a NEWER sibling when it is no longer
--- claimable at all — a runtime rebind left it on another runtime, or its wakeup
--- rule moved to a revision the row does not carry. Leaving it queued means the
--- agent later burns a max_concurrent_tasks slot re-running a card it already
--- reported on, ahead of the live work waiting behind it.
+-- ClaimAgentTask serializes on (issue, agent) only against a sibling that has
+-- already begun, so one agent can hold several queued rows on one card and a
+-- newer row can run to completion while an older one is still claimable. A row
+-- that is genuinely dead is already retired by the transition that kills it: a
+-- rebind follows the current binding, and a rule revision is bumped only in the
+-- transaction that first runs CancelUnstartedWakeupTasks (wakeup.sql:64-67), so
+-- no stale wake is left queued for this predicate to find. What it can reach is
+-- a row that still carries a promise — an assignment or rerun pass the completed
+-- run genuinely replaced, or a comment that run already delivered.
 --
 -- The coverage fence is what makes this cancel non-lossy. A queued row is the
 -- promise that its planned inputs (@newer_task's receipt does not already hold
@@ -811,6 +814,19 @@ RETURNING *;
 -- up on. A row carrying any input the finished run did not receive still owes
 -- that instruction, and keeps its queue slot; dropping it would silently lose a
 -- member's comment, which is the failure MUL-4465 was about.
+--
+-- A wakeup-backed row is excluded outright (context->>'wakeup_id' IS NULL, the
+-- shape every other wakeup fence in this file uses) because its obligation is
+-- not comment-shaped: CreateWakeupTask writes the instruction into handoff_note
+-- and context, and a mirror wake — a comment.created rule filtered on an agent
+-- with no parent comment — carries no trigger_comment_id at all. With no comment
+-- input both coverage arms pass vacuously, so the older wake would be cancelled
+-- merely because a newer run of the same agent finished, while nothing had ever
+-- read its instruction: reconcileCommentsOnCompletion replays only comments
+-- created after the completing run was created, so a wake older than that run is
+-- outside the replay window and the cancel is itself the loss. A wake whose rule
+-- is disabled or moved revision is already unclaimable in ClaimAgentTask; a live
+-- one stays queued, claimable and dispatching, which is why it was armed.
 --
 -- Scoped to one (issue, agent) pair on purpose: another agent's queued task on
 -- the same card is that agent's live work. Callers run this on COMPLETION only
@@ -830,6 +846,7 @@ WHERE issue_id = sqlc.arg('issue_id')
   AND status = 'queued'
   AND started_at IS NULL
   AND created_at < sqlc.arg('newer_task_created_at')
+  AND context->>'wakeup_id' IS NULL
   AND (trigger_comment_id IS NULL OR trigger_comment_id = ANY(sqlc.arg('delivered_comment_ids')::uuid[]))
   AND coalesced_comment_ids <@ sqlc.arg('delivered_comment_ids')::uuid[]
 RETURNING *;
