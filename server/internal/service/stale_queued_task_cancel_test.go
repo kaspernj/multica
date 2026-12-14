@@ -12,6 +12,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/dbid"
 )
 
 // STOE-3000. A queued row is a promise that an agent still owes this card a
@@ -73,6 +74,40 @@ func (f staleRunFixture) seedStaleRun(t *testing.T, status string, age time.Dura
 		RETURNING id`,
 		f.agentID, f.runtimeID, f.issueID, status, age.String(), triggerID, begun).Scan(&id); err != nil {
 		t.Fatalf("seed %s run: %v", status, err)
+	}
+	t.Cleanup(func() { f.pool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, id) })
+	return id
+}
+
+// seedWakeupRun inserts the shape a run enqueued by an issue wakeup actually
+// has: queued, no trigger comment at all, its instruction in handoff_note, and
+// the rule it came from in context. The issue_wakeup row is seeded too — enabled
+// and at the revision the task carries — because that is what makes the row live
+// work rather than a leftover, and ClaimAgentTask reads exactly that pair as its
+// claim fence for a wake.
+func (f staleRunFixture) seedWakeupRun(t *testing.T, age time.Duration, instruction string) pgtype.UUID {
+	t.Helper()
+	ctx := context.Background()
+	wakeupID := dbid.NewV7()
+	if _, err := f.pool.Exec(ctx, `
+		INSERT INTO issue_wakeup (id, workspace_id, issue_id, agent_id, created_by, instruction, kind, mode)
+		VALUES ($1, $2, $3, $4, $5, $6, 'event', 'continuous')`,
+		wakeupID, f.workspaceID, f.issueID, f.agentID, f.userID, instruction); err != nil {
+		t.Fatalf("seed wakeup rule: %v", err)
+	}
+	t.Cleanup(func() { f.pool.Exec(context.Background(), `DELETE FROM issue_wakeup WHERE id = $1`, wakeupID) })
+
+	var id pgtype.UUID
+	if err := f.pool.QueryRow(ctx, `
+		INSERT INTO agent_task_queue (
+			agent_id, runtime_id, issue_id, status, priority, created_at,
+			handoff_note, trigger_summary, trigger_evidence_kind, trigger_evidence_ref_id, context)
+		VALUES ($1, $2, $3, 'queued', 0, now() - $4::interval,
+		        $5, 'Wakeup: ' || $5, 'issue_wakeup', $6,
+		        jsonb_build_object('wakeup_id', ($6::uuid)::text, 'wakeup_revision', 1))
+		RETURNING id`,
+		f.agentID, f.runtimeID, f.issueID, age.String(), instruction, wakeupID).Scan(&id); err != nil {
+		t.Fatalf("seed wakeup run: %v", err)
 	}
 	t.Cleanup(func() { f.pool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, id) })
 	return id
@@ -357,5 +392,70 @@ func TestOpenCardKeepsEveryQueuedRun(t *testing.T) {
 	}
 	if got := taskStatus(t, f.pool, queued); got != "queued" {
 		t.Fatalf("open card queued run became %q", got)
+	}
+}
+
+// TestCompletionNeverSupersedesAnUndeliveredWakeupRun is the STOE-3008 fence. A
+// run enqueued by an issue wakeup carries its obligation in handoff_note and
+// context, not in a comment id: a comment.created mirror rule filtered on an
+// agent has no parent comment, so the row holds trigger_comment_id NULL and an
+// empty delivered_comment_ids. Both arms of the coverage fence then hold
+// vacuously and the older wake is cancelled purely because a newer run of the
+// same agent finished — while nothing has ever read its instruction, because
+// reconcileCommentsOnCompletion replays only comments created after the
+// completing run was created. The wake keeps its slot, and the plain queued row
+// the newer pass genuinely covers is still superseded: the fence is narrowed,
+// not removed.
+func TestCompletionNeverSupersedesAnUndeliveredWakeupRun(t *testing.T) {
+	f := newStaleRunFixture(t)
+	ctx := context.Background()
+
+	delivered := f.seedComment(t, "a thread the finished run answered")
+
+	// The measured STOE-2692 shape: the mirror wake (15:06:56Z) predates the
+	// repair run (15:29:56Z), so the completing run's replay window cannot reach
+	// the wake's instruction no matter which comment that run delivered.
+	wake := f.seedWakeupRun(t, 3*time.Hour, "Conny Text commented on this card since your last run; read the thread and repair it.")
+	covered := f.seedStaleRun(t, "queued", 2*time.Hour, util.UUIDToString(delivered))
+	runner := f.seedStaleRun(t, "running", 1*time.Hour, util.UUIDToString(delivered))
+
+	if _, err := f.pool.Exec(ctx, `
+		UPDATE agent_task_queue SET delivered_comment_ids = ARRAY[$2::uuid] WHERE id = $1`,
+		runner, delivered); err != nil {
+		t.Fatalf("stamp delivered receipt: %v", err)
+	}
+
+	if _, err := f.svc.CompleteTask(ctx, runner, []byte("{}"), "", "", "", false, "", ""); err != nil {
+		t.Fatalf("CompleteTask: %v", err)
+	}
+
+	if got := taskStatus(t, f.pool, wake); got != "queued" {
+		t.Fatalf("wakeup-backed queued run became %q; a wake whose instruction never reached an agent must outlive a newer sibling run", got)
+	}
+	var failureReason, errorText pgtype.Text
+	if err := f.pool.QueryRow(ctx, `SELECT failure_reason, error FROM agent_task_queue WHERE id = $1`, wake).Scan(&failureReason, &errorText); err != nil {
+		t.Fatalf("read surviving wake: %v", err)
+	}
+	if failureReason.Valid || errorText.Valid {
+		t.Fatalf("surviving wake carries failure_reason=%q error=%q; a live run must hold no cancel record", failureReason.String, errorText.String)
+	}
+
+	if ev := f.readCancelledEvidence(t, covered); ev.reason != "superseded_by_newer_run" {
+		t.Fatalf("row the newer pass already delivered: failure_reason = %q, want superseded_by_newer_run", ev.reason)
+	}
+
+	// The surviving wake is not a leftover: ClaimAgentTask's own wakeup fence is
+	// what decides whether a wake is stale, and this one is still claimable work.
+	claimed, err := db.New(f.pool).ClaimAgentTask(ctx, db.ClaimAgentTaskParams{
+		PrepareLeaseSecs: 60,
+		AgentID:          util.MustParseUUID(f.agentID),
+		RuntimeID:        util.MustParseUUID(f.runtimeID),
+		RuntimeStaleSecs: 30,
+	})
+	if err != nil {
+		t.Fatalf("claim the surviving wake: %v", err)
+	}
+	if util.UUIDToString(claimed.ID) != util.UUIDToString(wake) {
+		t.Fatalf("claimed run %s, want the surviving wake %s", util.UUIDToString(claimed.ID), util.UUIDToString(wake))
 	}
 }
