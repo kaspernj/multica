@@ -3580,6 +3580,9 @@ func (c *codexClient) handleRawNotification(method string, params map[string]any
 		if turn, ok := params["turn"].(map[string]any); ok {
 			c.extractUsageFromMap(turn)
 		}
+		if status == "completed" && c.onMessage != nil {
+			c.onMessage(Message{Type: MessageTurnComplete})
+		}
 
 		// Some cancellation and transport-failure paths do not emit an
 		// item/completed snapshot. Flush the aggregate of every complete delta

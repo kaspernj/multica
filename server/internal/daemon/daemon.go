@@ -8987,10 +8987,18 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if supplementSupported {
 		taskCapabilities = append(taskCapabilities, protocol.DaemonCapabilityTaskSupplementV1)
 	}
-	taskSupplementNegotiated, err := d.client.StartTask(prepareCtx, task, taskCapabilities...)
+	var runtimeConfig json.RawMessage
+	if task.Agent != nil {
+		runtimeConfig = task.Agent.RuntimeConfig
+	}
+	savedRunBudget, taskSupplementNegotiated, err := d.client.StartTaskWithBudget(
+		prepareCtx, task, requestedRunBudget(runtimeConfig, task.RunBudget), taskCapabilities...)
 	if err != nil {
 		stopPrepareLease()
 		return TaskResult{}, fmt.Errorf("start task failed: %w", err)
+	}
+	if savedRunBudget != nil {
+		task.RunBudget = savedRunBudget
 	}
 	if taskSupplementNegotiated {
 		// Register before provider launch so a hint cannot arrive in the gap
@@ -9318,6 +9326,8 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		idleWatchdogTimeout = d.cfg.OpenCodeIdleWatchdog
 	}
 	execOpts := agent.ExecOptions{
+		RunBudget:                  runBudgetForExecution(task.RunBudget),
+		MaxTurns:                   runBudgetMaxTurns(task.RunBudget),
 		SkillInvocation:            skillInvocation,
 		EnableTaskSupplement:       taskSupplementNegotiated,
 		CursorHookCommand:          cursorHookCommand,
@@ -9712,6 +9722,17 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			Usage:     usageEntries,
 		}
 		return taskResult, nil
+	case "budget_exceeded":
+		reason := budgetReasonFromError(result.Error)
+		return TaskResult{
+			Status:        "blocked",
+			Comment:       result.Error,
+			SessionID:     result.SessionID,
+			WorkDir:       env.WorkDir,
+			EnvRoot:       env.RootDir,
+			FailureReason: budgetTaskFailureReason(reason).String(),
+			Usage:         usageEntries,
+		}, nil
 	case "timeout":
 		// Surface session_id/work_dir so the chat resume pointer is kept
 		// in sync even when the agent times out after building a session.
@@ -10225,6 +10246,38 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 	// drain, leaving the subprocess running.
 	agentCtx, agentCancel := context.WithCancel(ctx)
 	defer agentCancel()
+	var budgetFailure atomic.Pointer[string]
+	fireBudget := func(reason string) {
+		reasonCopy := reason
+		if budgetFailure.CompareAndSwap(nil, &reasonCopy) {
+			taskLog.Warn("run budget exceeded", "failure_reason", reason)
+			agentCancel()
+		}
+	}
+	var deadlineTimer *time.Timer
+	if deadline := opts.RunBudget.DeadlineAt; deadline != nil {
+		deadlineTimer = time.AfterFunc(max(time.Until(*deadline), 0), func() { fireBudget("deadline_exceeded") })
+		defer deadlineTimer.Stop()
+	}
+	if opts.RunBudget.MaxTokens > 0 {
+		priorOnUsage := opts.OnUsage
+		opts.OnUsage = func(usage map[string]agent.TokenUsage) {
+			var tokens int64
+			for _, modelUsage := range usage {
+				for _, count := range []int64{modelUsage.InputTokens, modelUsage.OutputTokens, modelUsage.CacheReadTokens, modelUsage.CacheWriteTokens} {
+					if count > 0 && tokens <= int64(^uint64(0)>>1)-count {
+						tokens += count
+					}
+				}
+			}
+			if tokens >= opts.RunBudget.MaxTokens {
+				fireBudget("tokens_exhausted")
+			}
+			if priorOnUsage != nil {
+				priorOnUsage(usage)
+			}
+		}
+	}
 
 	session, err := backend.Execute(agentCtx, prompt, opts)
 	if err != nil {
@@ -10280,6 +10333,21 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 	defer drainCancel()
 
 	var toolCount atomic.Int32
+	var turns atomic.Int64
+	var observedOutput atomic.Value
+	rememberOutput := func(value string) {
+		if value == "" {
+			return
+		}
+		previous, _ := observedOutput.Load().(string)
+		observedOutput.Store(appendLastOutputLines(previous, value))
+	}
+	budgetResult := func(reason string, result agent.Result) agent.Result {
+		if result.Output == "" {
+			result.Output, _ = observedOutput.Load().(string)
+		}
+		return budgetFailureResult(reason, result)
+	}
 	// lastActivityAt records (as awakeclock nanos) when the drain loop most
 	// recently received a message from the backend. The idle watchdog
 	// reads this to decide whether the agent has gone silent for too long.
@@ -10454,8 +10522,66 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 		}
 
 		var sessionPinned atomic.Bool
+		var noProgressTimer *time.Timer
+		var noProgressC <-chan time.Time
+		var noProgressRepoState string
+		stopNoProgress := func() {
+			if noProgressTimer != nil {
+				if !noProgressTimer.Stop() {
+					select {
+					case <-noProgressTimer.C:
+					default:
+					}
+				}
+			}
+			noProgressC = nil
+		}
+		armNoProgress := func() {
+			seconds := opts.RunBudget.NoProgressSeconds
+			if seconds <= 0 {
+				return
+			}
+			noProgressRepoState = repositoryState(drainCtx, opts.Cwd)
+			if noProgressTimer == nil {
+				noProgressTimer = time.NewTimer(time.Duration(seconds) * time.Second)
+			} else {
+				if !noProgressTimer.Stop() {
+					select {
+					case <-noProgressTimer.C:
+					default:
+					}
+				}
+				noProgressTimer.Reset(time.Duration(seconds) * time.Second)
+			}
+			noProgressC = noProgressTimer.C
+		}
+		resetNoProgressAfterRepositoryChange := func() {
+			noProgressRepoState = repositoryState(drainCtx, opts.Cwd)
+			seconds := opts.RunBudget.NoProgressSeconds
+			if noProgressTimer != nil {
+				if !noProgressTimer.Stop() {
+					select {
+					case <-noProgressTimer.C:
+					default:
+					}
+				}
+				noProgressTimer.Reset(time.Duration(seconds) * time.Second)
+				noProgressC = noProgressTimer.C
+			}
+		}
+		refreshNoProgressRepository := func() {
+			if noProgressC != nil && repositoryState(drainCtx, opts.Cwd) != noProgressRepoState {
+				resetNoProgressAfterRepositoryChange()
+			}
+		}
 		for {
 			select {
+			case <-noProgressC:
+				if repositoryState(drainCtx, opts.Cwd) != noProgressRepoState {
+					resetNoProgressAfterRepositoryChange()
+				} else {
+					fireBudget("no_progress")
+				}
 			case msg, ok := <-session.Messages:
 				if !ok {
 					goto drainDone
@@ -10510,6 +10636,14 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 					}
 				case agent.MessageToolUse:
 					n := toolCount.Add(1)
+					if opts.RunBudget.MaxToolCalls > 0 && int64(n) >= opts.RunBudget.MaxToolCalls {
+						fireBudget("tool_calls_exhausted")
+					}
+					if noProgressC == nil {
+						armNoProgress()
+					} else {
+						refreshNoProgressRepository()
+					}
 					inFlightTools.Add(1)
 					taskLog.Info(fmt.Sprintf("tool #%d: %s", n, msg.Tool))
 					mu.Lock()
@@ -10552,7 +10686,9 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 							break
 						}
 					}
+					refreshNoProgressRepository()
 					output, outputTruncated := toolOutputPreview(msg.Output)
+					rememberOutput(output)
 					mu.Lock()
 					sealPendingLocked()
 					toolName := msg.Tool
@@ -10582,12 +10718,21 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 						flushFirstVisible()
 					}
 				case agent.MessageText:
+					rememberOutput(msg.Content)
+					if msg.Content != "" {
+						stopNoProgress()
+					}
 					if msg.Content != "" {
 						taskLog.Debug("agent", "text", truncateLog(msg.Content, 200))
 					}
 					appendPending("text", msg.Content, observedAt)
 					if msg.Content != "" {
 						flushFirstVisible()
+					}
+				case agent.MessageTurnComplete:
+					turnCount := turns.Add(1)
+					if opts.RunBudget.MaxTurns > 0 && turnCount >= opts.RunBudget.MaxTurns {
+						fireBudget("turns_exhausted")
 					}
 				case agent.MessageError:
 					taskLog.Error("agent error", "content", msg.Content)
@@ -10691,6 +10836,9 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 	case result, ok := <-session.Result:
 		stopWatchdog()
 		waitForDrain()
+		if reason := budgetFailure.Load(); reason != nil && result.Status != "cleanup_unconfirmed" {
+			return budgetResult(*reason, result), toolCount.Load(), nil
+		}
 		if !ok && session.CleanupRequired {
 			return cleanupUnconfirmed()
 		}
@@ -10715,6 +10863,12 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 		// hand back (and let runTask fail-and-broadcast) a still-flushing
 		// transcript either.
 		waitForDrain()
+		if reason := budgetFailure.Load(); reason != nil {
+			if result, delivered, _ := awaitTerminalResult("run_budget"); delivered {
+				return budgetResult(*reason, result), toolCount.Load(), nil
+			}
+			return budgetResult(*reason, agent.Result{}), toolCount.Load(), nil
+		}
 		// Idle watchdog cancels via agentCancel(), which propagates here as
 		// context.Canceled. Check this BEFORE the generic cancelled/timeout
 		// classifiers so a watchdog-induced stop isn't misreported as a
