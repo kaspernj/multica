@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/multica-ai/multica/server/pkg/agent"
 	"github.com/multica-ai/multica/server/pkg/remotemcp"
 	"time"
 
@@ -170,6 +171,37 @@ func TestStartTaskCapabilityNegotiationMixedVersions(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestStartTaskWithBudgetSendsLimitsAndReadsSavedDeadline(t *testing.T) {
+	deadline := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
+	task := startTestClaim()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			RunBudget *agent.RunBudget `json:"run_budget"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode start request: %v", err)
+		}
+		if body.RunBudget == nil || body.RunBudget.MaxTurns != 8 || body.RunBudget.DeadlineSeconds != 3600 {
+			t.Errorf("requested run budget = %+v", body.RunBudget)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"run_budget": agent.RunBudget{
+			MaxTurns: 8, DeadlineSeconds: 3600, DeadlineAt: &deadline,
+		}})
+	}))
+	defer srv.Close()
+
+	saved, _, err := NewClient(srv.URL).StartTaskWithBudget(context.Background(), task, &agent.RunBudget{
+		MaxTurns: 8, DeadlineSeconds: 3600,
+	})
+	if err != nil {
+		t.Fatalf("StartTaskWithBudget: %v", err)
+	}
+	if saved == nil || saved.DeadlineAt == nil || !saved.DeadlineAt.Equal(deadline) {
+		t.Fatalf("saved budget = %+v, want deadline %s", saved, deadline)
 	}
 }
 

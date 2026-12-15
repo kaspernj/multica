@@ -406,6 +406,7 @@ type AgentTaskResponse struct {
 	CancelledBy              *TaskCancellationActor `json:"cancelled_by,omitempty"`
 
 	ID                   string                 `json:"id"`
+	RunBudget            *agent.RunBudget       `json:"run_budget,omitempty"`
 	AgentID              string                 `json:"agent_id"`
 	RuntimeID            string                 `json:"runtime_id"`
 	IssueID              string                 `json:"issue_id"`
@@ -890,6 +891,10 @@ func taskToResponse(t db.AgentTaskQueue, workspaceID string) AgentTaskResponse {
 		TaskID string `json:"comment_change_cancelled_task_id"`
 	}
 	_ = json.Unmarshal(t.Context, &cancellation)
+	var runBudgetContext struct {
+		RunBudget *agent.RunBudget `json:"run_budget"`
+	}
+	_ = json.Unmarshal(t.Context, &runBudgetContext)
 	var result any
 	if t.Result != nil {
 		json.Unmarshal(t.Result, &result)
@@ -925,6 +930,7 @@ func taskToResponse(t db.AgentTaskQueue, workspaceID string) AgentTaskResponse {
 		CancelledBy:              taskCancellationActorToResponse(t),
 
 		ID:                     uuidToString(t.ID),
+		RunBudget:              runBudgetContext.RunBudget,
 		AgentID:                uuidToString(t.AgentID),
 		RuntimeID:              uuidToString(t.RuntimeID),
 		IssueID:                uuidToString(t.IssueID),
