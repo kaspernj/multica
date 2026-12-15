@@ -4627,6 +4627,7 @@ func (s *TaskService) maybeLogClaimSlow(agentID pgtype.UUID, outcome string, sta
 type TaskStartCapabilities struct {
 	Supplement     bool
 	ProcessCleanup bool
+	RunBudget      []byte
 }
 
 // StartTask transitions a dispatched task to running.
@@ -4640,7 +4641,7 @@ func (s *TaskService) StartTask(ctx context.Context, taskID pgtype.UUID, capabil
 	var change *qoderIssueChange
 	err := s.runInTx(ctx, func(q *db.Queries) error {
 		var err error
-		task, err = q.StartAgentTaskWithSupplement(ctx, db.StartAgentTaskWithSupplementParams{TaskID: taskID, EnableTaskSupplement: offered.Supplement, EnableProcessCleanup: offered.ProcessCleanup})
+		task, err = q.StartAgentTaskWithSupplement(ctx, db.StartAgentTaskWithSupplementParams{TaskID: taskID, EnableTaskSupplement: offered.Supplement, EnableProcessCleanup: offered.ProcessCleanup, RunBudget: offered.RunBudget})
 		if err != nil {
 			return err
 		}
@@ -4683,6 +4684,7 @@ func (s *TaskService) StartTaskForClaim(ctx context.Context, claim db.LockAgentT
 			TaskID:               task.ID,
 			EnableTaskSupplement: offered.Supplement,
 			EnableProcessCleanup: offered.ProcessCleanup,
+			RunBudget:            offered.RunBudget,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("start claimed task: %w", err)
