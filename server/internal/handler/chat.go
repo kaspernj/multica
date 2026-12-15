@@ -1975,9 +1975,18 @@ func (h *Handler) CancelTaskByUser(w http.ResponseWriter, r *http.Request) {
 		QueueAction:                queueAction,
 		CancelledBy:                h.taskCancellationActor(r.Context(), actorType, actorID),
 		UserInitiated:              true,
+		// Stopping a run nobody claimed must not end the card's claim on its
+		// agent: a queued wake goes back to the rule that started it.
+		RearmWakeupLeg: true,
 	})
 	if errors.Is(err, service.ErrTaskNoLongerQueued) {
 		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if errors.Is(err, service.ErrWakeLegUnrecoverable) {
+		// The run stays queued: stopping it here would end the card's only wake,
+		// which is the state this refusal exists to prevent.
+		writeErrorCode(w, http.StatusConflict, "wake_leg_unrecoverable", err.Error())
 		return
 	}
 	if err != nil {

@@ -2982,6 +2982,13 @@ type CancelTaskOptions struct {
 	// delegated-failure recovery signal planned into the task; automatic
 	// cancellations must leave that signal replayable.
 	UserInitiated bool
+	// RearmWakeupLeg makes an explicit Stop return the run's wake inputs to the
+	// wakeup rule that started them, in the same transaction that cancels the run
+	// and only while that run never reached a daemon. Stopping the run therefore
+	// cannot quietly orphan the card's claim on its agent. Only a caller that stops
+	// one run someone asked for sets it: a workflow that withdraws a whole hand-off
+	// has to keep its promise void.
+	RearmWakeupLeg bool
 }
 
 // CancelTask cancels a single task by ID for an automatic server path. It does
@@ -3004,8 +3011,27 @@ func (s *TaskService) CancelTask(ctx context.Context, taskID pgtype.UUID) (*db.A
 // CancelTaskByUser is the explicit issue-task cancellation path. Unlike an
 // automatic server cancellation, it terminally acknowledges any delegated-
 // failure recovery signal carried by the task so the sweeper respects the
-// user's decision instead of recreating the task.
+// user's decision instead of recreating the task. A queued run a wakeup rule
+// started is handed back to that rule, because the caller stopped the run, not
+// the card's claim on the agent.
 func (s *TaskService) CancelTaskByUser(ctx context.Context, taskID pgtype.UUID, actor TaskCancellationActor) (*db.AgentTaskQueue, error) {
+	result, err := s.CancelTaskWithResult(ctx, taskID, CancelTaskOptions{
+		ClientSupportsDraftRestore: true,
+		CancelledBy:                actor,
+		UserInitiated:              true,
+		RearmWakeupLeg:             true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &result.Task, nil
+}
+
+// CancelTaskForHandoff stops a run as part of a workflow transition rather than
+// because anyone asked about that run: the card changed hands, and the previous
+// handler's queued promise moved with it. It keeps the cancellation terminal,
+// where CancelTaskByUser would hand the run back to its wakeup rule.
+func (s *TaskService) CancelTaskForHandoff(ctx context.Context, taskID pgtype.UUID, actor TaskCancellationActor) (*db.AgentTaskQueue, error) {
 	result, err := s.CancelTaskWithResult(ctx, taskID, CancelTaskOptions{
 		ClientSupportsDraftRestore: true,
 		CancelledBy:                actor,
@@ -3060,6 +3086,7 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 		task                 db.AgentTaskQueue
 		cancelledChatMessage *CancelledChatMessageResult
 		queuedChat           []db.AgentTaskQueue
+		rearmed              int64
 		err                  error
 	)
 	if opts.QueuedOnly {
@@ -3092,6 +3119,17 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 		// other connection while the pointer still names the previous turn's
 		// session, and a queued follow-up can resume that older session.
 		err = s.runInTx(ctx, func(qtx *db.Queries) error {
+			// A wake leg's rule is locked here, ahead of the task row, because
+			// dispatch reaches agent_task_queue only from behind the same rule
+			// row; locking it after the cancel would cross the two orders.
+			var wakeLeg *db.IssueWakeup
+			if opts.RearmWakeupLeg {
+				w, err := lockWakeLegForRearm(ctx, qtx, taskID)
+				if err != nil {
+					return err
+				}
+				wakeLeg = w
+			}
 			if err := lockChatSessionForTaskWrite(ctx, qtx, taskID); err != nil {
 				return err
 			}
@@ -3119,6 +3157,17 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 				return err
 			}
 			task = cancelled
+			// The recovery commits with the cancellation or not at all, the same
+			// invariant settleTerminalTaskState carries: a wake leg whose inputs
+			// could not be returned leaves the run queued instead of reporting a
+			// Stop that silently orphaned the card.
+			if opts.RearmWakeupLeg {
+				inputs, err := rearmCancelledWakeLeg(ctx, qtx, wakeLeg, cancelled)
+				if err != nil {
+					return err
+				}
+				rearmed = inputs
+			}
 			if err := qtx.MarkPiTaskProcessCleanupPending(ctx, task.ID); err != nil {
 				return fmt.Errorf("mark cancelled runtime cleanup pending: %w", err)
 			}
@@ -3137,6 +3186,12 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 	if errors.Is(err, ErrTaskNoLongerQueued) {
 		return nil, err
 	}
+	if errors.Is(err, ErrWakeLegUnrecoverable) {
+		// Refused rather than failed: the run is still queued, and the caller's
+		// next move is spelled out in the message. Wrapping it in "cancel task:"
+		// would bury the part that says what to do.
+		return nil, err
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		existing, err := s.Queries.GetAgentTask(ctx, taskID)
 		if err != nil {
@@ -3150,6 +3205,12 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 
 	slog.Info("task cancelled", "task_id", util.UUIDToString(task.ID), "issue_id", util.UUIDToString(task.IssueID))
 	s.captureTaskCancelled(ctx, task)
+	if rearmed > 0 {
+		slog.Info("cancel task: wakeup re-armed for the cancelled run",
+			"task_id", util.UUIDToString(task.ID),
+			"issue_id", util.UUIDToString(task.IssueID),
+			"inputs", rearmed)
+	}
 	s.publishRequeuedChatTasks(ctx, queuedChat)
 	if !opts.QueuedOnly {
 		cancelledChatMessage = s.finalizeCancelledChatMessage(ctx, task, opts)
