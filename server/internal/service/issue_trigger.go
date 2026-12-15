@@ -82,25 +82,10 @@ func allowAllAgents(db.Agent) bool { return true }
 // replacing the per-site copies that drifted (squad omitted, self-loop
 // omitted, four entry points inconsistent — see MUL-3375).
 //
-// It is intentionally a distinct predicate from the comment trigger
-// (assignee fallback comment routing): issue writes park on backlog while comments fire
-// in any status. The two only share leaf readiness checks (AgentReadiness,
-// the pending-task dedup), not the top-level decision.
-//
-// The decision must equal the real enqueue conditions so preview never claims
-// a net-new run that the write path then drops. The write enqueues through
-// CreateAgentTask, guarded by the (issue_id, agent_id) partial unique index
-// over pending (queued/dispatched) tasks; the pending check below mirrors that
-// guard, and only the status source needs it:
-//   - status source (backlog → active) can re-fire against an assignee that
-//     already holds a pending task (e.g. one a @mention raised while the issue
-//     sat in backlog); the check keeps preview from promising a run the unique
-//     index would coalesce away.
-//   - assign source (create / assignee change) skips the check: a create
-//     targets a fresh issue with no prior task, and a reassignment no longer
-//     cancels existing tasks (#4963 / MUL-4113) — in the rare case the new
-//     assignee already holds a pending task the insert simply no-ops on the
-//     same unique index, so the assignee still ends up with one pending run.
+// Fresh work from issue writes follows the automatic-run status gate.
+// Explicit workflow handoffs into review or blocked have their own authority.
+// The enqueue path also arbitrates the issue/agent's queued slot with comment
+// and wakeup triggers that arrive after this decision.
 func (s *IssueService) WillEnqueueRun(ctx context.Context, in IssueTriggerInput, probe IssueTriggerProbe) (IssueRunTrigger, bool) {
 	issue := in.Issue
 	if !issue.AssigneeType.Valid || !issue.AssigneeID.Valid {
@@ -130,17 +115,17 @@ func (s *IssueService) WillEnqueueRun(ctx context.Context, in IssueTriggerInput,
 		return IssueRunTrigger{}, false
 	}
 
+	workflowContinuation := in.EnteredHandoffStep &&
+		(currentStatus == issuestatus.InReview || currentStatus == issuestatus.Blocked)
+	if !allowsAutomaticIssueRun(currentStatus) && !workflowContinuation {
+		return IssueRunTrigger{}, false
+	}
+
 	var source RunEnqueueSource
 	switch {
 	case in.IsCreate || in.AssigneeChanged:
-		// Backlog is the parking lot: assigning into backlog never starts a run.
-		if currentStatus == "backlog" {
-			return IssueRunTrigger{}, false
-		}
 		source = RunSourceAssign
-	case in.StatusChanged && prevStatus == "backlog" &&
-		currentStatus != "backlog" &&
-		currentStatus != "done" && currentStatus != "cancelled":
+	case in.StatusChanged && prevStatus == "backlog":
 		source = RunSourceStatus
 	default:
 		return IssueRunTrigger{}, false
@@ -231,4 +216,14 @@ func (s *IssueService) hasPendingRun(ctx context.Context, issueID, agentID pgtyp
 		return true
 	}
 	return pending
+}
+
+// Workflow handoffs and comment continuations have their own admission paths.
+func allowsAutomaticIssueRun(status string) bool {
+	switch status {
+	case issuestatus.Backlog, issuestatus.Done, issuestatus.Cancelled, issuestatus.InReview, issuestatus.Blocked:
+		return false
+	default:
+		return true
+	}
 }

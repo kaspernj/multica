@@ -189,14 +189,34 @@ func TestRampwayCompletionPersistence(t *testing.T) {
 	}
 	assertStatus(send(router, endpoint+"/binding", binding, scope.BindingToken), http.StatusNoContent)
 	nextEvent := makeEvent(anotherRun, revision)
-	// The standard queue allows one pending issue assignment for the original
-	// owner. A later run's producer retries once that queue slot is clear.
-	assertStatus(send(router, endpoint, nextEvent, scope.SigningSecret), http.StatusServiceUnavailable)
-	assertCounts(3, 1)
-	if _, err := testPool.Exec(ctx, `UPDATE agent_task_queue SET status='completed'
-		WHERE issue_id=$1 AND trigger_evidence_kind='rampway_completion'`, issue); err != nil {
-		t.Fatal(err)
+	// The receipt and its continuation commit together. With the original
+	// owner's queued slot occupied, the continuation waits on its own row.
+	assertStatus(send(router, endpoint, nextEvent, scope.SigningSecret), http.StatusNoContent)
+	assertCounts(4, 2)
+	if got := count(`SELECT count(*) FROM rampway_completion_binding b JOIN agent_task_queue q
+		ON q.id=b.continuation_task_id WHERE b.scope=$1 AND q.agent_id=$2
+		AND q.delegated_from_task_id=$3 AND q.trigger_evidence_ref_id=$4 AND q.status='deferred'`,
+		scopeKey, agent, source, nextEvent.ID); got != 1 {
+		t.Fatalf("deferred continuations retaining the original owner, source task, and receipt = %d, want one", got)
+	}
+	if got := count(`SELECT count(*) FROM agent_task_queue
+		WHERE issue_id=$1 AND agent_id=$2 AND status='queued'`, issue, agent); got != 1 {
+		t.Fatalf("queued owner legs while the continuation waits = %d, want one", got)
 	}
 	assertStatus(send(router, endpoint, nextEvent, scope.SigningSecret), http.StatusNoContent)
+	assertCounts(4, 2)
+	if _, err := testPool.Exec(ctx, `UPDATE agent_task_queue SET status='completed'
+		WHERE issue_id=$1 AND trigger_evidence_ref_id=$2 AND status='queued'`, issue, event.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := testHandler.TaskService.PromoteDueDeferredTasksForRuntime(ctx, parseUUID(runtime)); err != nil {
+		t.Fatal(err)
+	}
+	if got := count(`SELECT count(*) FROM rampway_completion_binding b JOIN agent_task_queue q
+		ON q.id=b.continuation_task_id WHERE b.scope=$1 AND q.issue_id=$2
+		AND q.agent_id=$3 AND q.trigger_evidence_ref_id=$4 AND q.status='queued'`,
+		scopeKey, issue, agent, nextEvent.ID); got != 1 {
+		t.Fatalf("queued continuations for the new receipt after promotion = %d, want one", got)
+	}
 	assertCounts(4, 2)
 }

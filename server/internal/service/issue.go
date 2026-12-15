@@ -957,12 +957,8 @@ func (s *IssueService) maybeEnqueueOnAssign(ctx context.Context, issue db.Issue,
 	if !issue.AssigneeType.Valid || !issue.AssigneeID.Valid {
 		return pgtype.UUID{}
 	}
-	// Backlog is the parking lot: nothing runs from it, so nothing here needs
-	// explaining either. Custom unstarted statuses do not inherit parking.
-	//
-	// Triage refuses for a different reason and so returns just as quietly: the
-	// entry is not yet work anyone agreed to do (MUL-7189 §2.3).
-	if issue.TriageState.Valid || issuestatus.Effective(ctx, s.Queries, issue.WorkspaceID, issue.Status) == "backlog" {
+	// Automatic assignment respects the issue's lifecycle and triage state.
+	if issue.TriageState.Valid || !allowsAutomaticIssueRun(issuestatus.Effective(ctx, s.Queries, issue.WorkspaceID, issue.Status)) {
 		return pgtype.UUID{}
 	}
 	verdict, admitted := agentAssigneeVerdict(ctx, s.runtimeLookup(s.Queries), issue)
@@ -996,18 +992,14 @@ func (s *IssueService) maybeEnqueueOnAssign(ctx context.Context, issue db.Issue,
 	return pgtype.UUID{}
 }
 
-// shouldEnqueueAgentTaskWithQueries returns true when an issue create should
-// trigger the assigned agent. Backlog issues are skipped — backlog acts as a
-// parking lot for pre-assigning without immediate execution. The assignment
-// path does the same test through agentAssigneeVerdict, which also tells it
-// WHY a refusal happened; this one runs inside the create transaction, where
-// there is nothing to tell anyone yet.
+// shouldEnqueueAgentTaskWithQueries evaluates automatic assignment inside the
+// create transaction, which already sees the new issue's status and triage state.
 func (s *IssueService) shouldEnqueueAgentTaskWithQueries(ctx context.Context, q *db.Queries, issue db.Issue) bool {
 	// Resolved through q, not s.Queries: this runs inside the create
 	// transaction and must see the same snapshot as the rest of it. (MUL-6243)
 	// That snapshot is also the only place a just-created Triage issue is
 	// visible, which is why the Triage check belongs on the same read.
-	if issue.TriageState.Valid || issuestatus.Effective(ctx, q, issue.WorkspaceID, issue.Status) == "backlog" {
+	if issue.TriageState.Valid || !allowsAutomaticIssueRun(issuestatus.Effective(ctx, q, issue.WorkspaceID, issue.Status)) {
 		return false
 	}
 	return isAgentAssigneeReadyWithQueries(ctx, s.runtimeLookup(q), issue)
@@ -1040,7 +1032,7 @@ func agentAssigneeVerdict(ctx context.Context, lookup RuntimeLookup, issue db.Is
 }
 
 func (s *IssueService) shouldEnqueueSquadLeaderOnAssign(ctx context.Context, issue db.Issue) bool {
-	if issue.TriageState.Valid || issuestatus.Effective(ctx, s.Queries, issue.WorkspaceID, issue.Status) == "backlog" {
+	if issue.TriageState.Valid || !allowsAutomaticIssueRun(issuestatus.Effective(ctx, s.Queries, issue.WorkspaceID, issue.Status)) {
 		return false
 	}
 	return s.isSquadLeaderReady(ctx, issue)

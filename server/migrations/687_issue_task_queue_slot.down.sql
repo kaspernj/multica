@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS idx_one_queued_task_per_issue_agent;
