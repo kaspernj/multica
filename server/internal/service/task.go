@@ -2946,6 +2946,8 @@ type CancelTaskResult struct {
 
 var ErrTaskNoLongerQueued = errors.New("task is no longer queued")
 
+var ErrLastQueuedWakeLeg = errors.New("cannot cancel the last unclaimed wake run for this issue and agent; pass allow_last_wake_leg=true to acknowledge the cancellation")
+
 // TaskCancellationActor is the point-in-time identity written onto a task when
 // an authenticated member or agent explicitly stops it. Automatic paths leave
 // this empty and the SQL transition records the system actor instead.
@@ -2982,6 +2984,9 @@ type CancelTaskOptions struct {
 	// delegated-failure recovery signal planned into the task; automatic
 	// cancellations must leave that signal replayable.
 	UserInitiated bool
+	// ProtectQueuedWakeLeg applies the issue wakeup guard on explicit Stop
+	// requests. Workflow reassignment can still withdraw the prior owner's run.
+	ProtectQueuedWakeLeg bool
 }
 
 // CancelTask cancels a single task by ID for an automatic server path. It does
@@ -3099,6 +3104,22 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 				cancelled db.AgentTaskQueue
 				err       error
 			)
+			if opts.UserInitiated && opts.ProtectQueuedWakeLeg {
+				wakeLeg, lockErr := qtx.LockUnclaimedIssueWakeLeg(ctx, taskID)
+				if lockErr == nil {
+					_, lockErr = qtx.LockQueuedIssueRunSurvivor(ctx, db.LockQueuedIssueRunSurvivorParams{
+						IssueID: wakeLeg.IssueID, AgentID: wakeLeg.AgentID, CancelledID: taskID,
+					})
+					if errors.Is(lockErr, pgx.ErrNoRows) {
+						return ErrLastQueuedWakeLeg
+					}
+				} else if errors.Is(lockErr, pgx.ErrNoRows) {
+					lockErr = nil
+				}
+				if lockErr != nil {
+					return fmt.Errorf("check queued wake run survivor: %w", lockErr)
+				}
+			}
 			if opts.UserInitiated {
 				cancelled, err = qtx.CancelAgentTaskByUser(ctx, db.CancelAgentTaskByUserParams{
 					ID:              taskID,

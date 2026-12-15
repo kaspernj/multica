@@ -579,6 +579,84 @@ func TestCancelTaskByUser_IssueTask_Succeeds(t *testing.T) {
 	}
 }
 
+func TestCancelTaskByUser_LastQueuedWakeLeg(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+
+	agentID := createHandlerTestAgent(t, "LastQueuedWakeLegAgent", []byte("[]"))
+
+	var issueID, taskID string
+	dbfx.QueryRow(t, `
+		INSERT INTO issue (workspace_id, title, status, priority, creator_id, creator_type, number, position)
+		VALUES ($1, 'last-queued-wake-leg', 'todo', 'medium', $2, 'member', 92006, 0)
+		RETURNING id
+	`, testWorkspaceID, testUserID).Scan(&issueID)
+	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM issue WHERE id = $1`, issueID) })
+
+	dbfx.QueryRow(t, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, status, priority, issue_id, context)
+		VALUES ($1, (SELECT runtime_id FROM agent WHERE id = $1), 'queued', 0, $2, jsonb_build_object('wakeup_id', gen_random_uuid()))
+		RETURNING id
+	`, agentID, issueID).Scan(&taskID)
+	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, taskID) })
+
+	cancel := func(taskID string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		testHandler.CancelTaskByUser(w, cancelTaskByUserRequest(t, testUserID, taskID))
+		return w
+	}
+	if w := cancel(taskID); w.Code != http.StatusConflict {
+		t.Fatalf("last queued wake leg: expected 409, got %d: %s", w.Code, w.Body.String())
+	}
+	issueReq := newRequestAs(testUserID, http.MethodPost, "/api/issues/"+issueID+"/tasks/"+taskID+"/cancel", nil)
+	issueReq = withURLParams(withChatTestWorkspaceCtx(t, issueReq), "id", issueID, "taskId", taskID)
+	issueResponse := httptest.NewRecorder()
+	testHandler.CancelTask(issueResponse, issueReq)
+	if issueResponse.Code != http.StatusConflict {
+		t.Fatalf("issue Stop: expected 409, got %d: %s", issueResponse.Code, issueResponse.Body.String())
+	}
+	if got := taskStatus(t, taskID); got != "queued" {
+		t.Fatalf("last leg status = %q, want queued", got)
+	}
+
+	var siblingID string
+	dbfx.QueryRow(t, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, status, priority, issue_id, context, comment_thread_id)
+		VALUES ($1, (SELECT runtime_id FROM agent WHERE id = $1), 'queued', 0, $2, jsonb_build_object('wakeup_id', gen_random_uuid()), gen_random_uuid())
+		RETURNING id
+	`, agentID, issueID).Scan(&siblingID)
+	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, siblingID) })
+	claim, err := testPool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer claim.Rollback(context.Background())
+	if _, err := claim.Exec(context.Background(), "SELECT id FROM agent_task_queue WHERE id = $1 FOR UPDATE", siblingID); err != nil {
+		t.Fatal(err)
+	}
+	if w := cancel(taskID); w.Code != http.StatusConflict {
+		t.Fatalf("locked survivor: expected 409, got %d: %s", w.Code, w.Body.String())
+	}
+	if err := claim.Rollback(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if w := cancel(taskID); w.Code != http.StatusOK {
+		t.Fatalf("duplicate wake leg: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if w := cancel(siblingID); w.Code != http.StatusConflict {
+		t.Fatalf("surviving wake leg: expected 409, got %d: %s", w.Code, w.Body.String())
+	}
+
+	req := cancelTaskByUserRequest(t, testUserID, siblingID)
+	req.URL.RawQuery = "allow_last_wake_leg=true"
+	w := httptest.NewRecorder()
+	testHandler.CancelTaskByUser(w, req)
+	if w.Code != http.StatusOK || taskStatus(t, siblingID) != "cancelled" {
+		t.Fatalf("explicit override: got %d: %s", w.Code, w.Body.String())
+	}
+}
+
 func TestCancelTaskByUser_DelegatedFailureRecoveryAcknowledgesSignal(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
