@@ -121,7 +121,11 @@ The failure reasons shown in the execution log and [Analytics](/analytics#errors
 | `invalid_task_identity` | The daemon refused a claimed task whose agent identity no longer matched: the agent moved to another runtime, its row is missing or contradicts the claim, or the [issue wakeup](/issue-wakeups) behind the run lost its authorization | Read the raw error to see which case fired. A runtime change clears with a plain retry; a real mismatch needs the agent or the wakeup fixed first |
 | `cleanup_unconfirmed` | The run ended, but the daemon could not confirm that the agent's background processes had exited | Check that machine for processes still running, then rerun the task manually; a successful manual run releases the block. Never retried automatically; see [Environment variables](/environment-variables#daemon-configuration) |
 | `cleanup_blocked` | A new run was refused because an earlier run of the same agent on that runtime left its process cleanup unconfirmed | Clear the leftover processes, then rerun the blocked task manually; see [Environment variables](/environment-variables#daemon-configuration) |
-
+| `deadline_exceeded` | The run reached its configured wall-clock deadline | Narrow the task or adjust the configured deadline, then retry |
+| `no_progress` | The run produced no meaningful progress within its configured limit | Review the run log for a stalled step, address it, then retry |
+| `tokens_exhausted` | The run used its configured token budget | Increase the token budget or narrow the task, then retry |
+| `tool_calls_exhausted` | The run used its configured tool-call budget | Increase the tool-call budget or narrow the task, then retry |
+| `turns_exhausted` | The run used its configured turn budget | Increase the turn budget or narrow the task, then retry |
 </Tab>
 <Tab value="Tool side (agent_error.*)" id="agent-error-reasons">
 
