@@ -108,6 +108,11 @@ import { RunLifecycleDemo } from "@/components/demos/run-lifecycle-demo";
 | `cancelled` | 手動で停止されたか、アーカイブ・削除に伴ってキャンセルされた | 対処不要 |
 | `timeout` | デーモンに設定された実行時間の上限を超えた | タスクの範囲を狭めるか、デーモンの `agent_timeout` を調整する |
 | `iteration_limit` | 実行の反復回数の上限に達した | タスクの範囲を狭める |
+| `turns_exhausted` | 実行のターン数の上限に達した | 再実行する前に、実行ログと実行予算を確認する |
+| `tool_calls_exhausted` | 実行のツール呼び出し回数の上限に達した | 再実行する前に、実行ログと実行予算を確認する |
+| `tokens_exhausted` | 実行のトークン数の上限に達した | 再実行する前に、実行ログと実行予算を確認する |
+| `no_progress` | 設定された時間内に進捗がなかった | 再実行する前に、実行ログと実行予算を確認する |
+| `deadline_exceeded` | 実行の期限に達した | 再実行する前に、実行ログと実行予算を確認する |
 | `agent_blocked` | エージェントが続行できないと自ら報告した | エージェントがコメントで求めた情報を補う |
 | `api_invalid_request` | プラットフォーム API が不正なリクエストを拒否した | リトライし、繰り返し発生する場合は問題を報告する |
 | `codex_semantic_inactivity` | Codex が長時間有効な出力を出さず、停滞と判定された | リトライするか、Codex の停滞タイムアウトを調整する |

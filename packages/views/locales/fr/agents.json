@@ -1021,6 +1021,8 @@
     "cancelled_by_system": "Annulée par le système",
     "cancelled_by_actor": "Annulée par {{name}}",
     "reasons": {
+      "cleanup_unconfirmed": "Le nettoyage des processus n’a pas été confirmé. Vérifiez les processus en arrière-plan avant de relancer la tâche manuellement.",
+      "cleanup_blocked": "La tâche a été bloquée car le nettoyage des processus d’une exécution précédente n’a pas été confirmé. Vérifiez les processus en arrière-plan avant de relancer la tâche manuellement.",
       "queued_expired": "Délai d'attente dans la file expiré",
       "issue_closed": "Annulée à la fermeture de la tâche",
       "superseded_by_newer_run": "Remplacée par une exécution plus récente",

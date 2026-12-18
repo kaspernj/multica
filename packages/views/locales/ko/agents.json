@@ -855,6 +855,8 @@
     "cancelled_by_system": "시스템에서 취소함",
     "cancelled_by_actor": "{{name}}이(가) 취소함",
     "reasons": {
+      "cleanup_unconfirmed": "프로세스 정리가 확인되지 않았습니다. 작업을 수동으로 다시 실행하기 전에 백그라운드 프로세스를 확인하세요.",
+      "cleanup_blocked": "이전 실행의 프로세스 정리가 확인되지 않아 작업이 차단되었습니다. 작업을 수동으로 다시 실행하기 전에 백그라운드 프로세스를 확인하세요.",
       "queued_expired": "대기열에서 만료됨",
       "issue_closed": "태스크가 종료되어 취소됨",
       "superseded_by_newer_run": "더 새로운 실행으로 대체됨",

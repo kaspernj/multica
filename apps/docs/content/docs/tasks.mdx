@@ -108,6 +108,11 @@ The failure reasons shown in the execution log and [Analytics](/analytics#errors
 | `cancelled` | Stopped manually, or cancelled along with an archive or delete | Nothing to do |
 | `timeout` | Exceeded the daemon's configured execution time limit | Narrow the issue scope, or adjust the daemon's `agent_timeout` |
 | `iteration_limit` | Hit the iteration cap for a run | Narrow the issue scope |
+| `turns_exhausted` | Reached the run’s turn limit | Check the run log and review the run budget before starting another run |
+| `tool_calls_exhausted` | Reached the run’s tool-call limit | Check the run log and review the run budget before starting another run |
+| `tokens_exhausted` | Reached the run’s token limit | Check the run log and review the run budget before starting another run |
+| `no_progress` | No progress within the configured interval | Check the run log and review the run budget before starting another run |
+| `deadline_exceeded` | Reached the run’s deadline | Check the run log and review the run budget before starting another run |
 | `agent_blocked` | The agent reported it cannot proceed | Provide what its comment asked for |
 | `api_invalid_request` | The platform API rejected an invalid request | Retry; report the problem if it recurs |
 | `codex_semantic_inactivity` | Codex produced no meaningful output for too long and was judged stalled | Retry, or adjust the Codex inactivity timeout |
