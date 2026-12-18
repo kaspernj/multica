@@ -862,20 +862,23 @@ WITH candidate AS MATERIALIZED (
 UPDATE agent_task_queue t
 SET status = 'running',
     started_at = now(),
-    context = jsonb_set(
-        COALESCE(t.context, '{}'::jsonb),
-        '{run_budget}',
-        COALESCE(
-            t.context->'run_budget',
-            $1::jsonb || jsonb_build_object(
-                'deadline_at', CASE
-                    WHEN COALESCE(($1::jsonb->>'deadline_seconds')::bigint, 0) > 0
-                    THEN now() + make_interval(secs => ($1::jsonb->>'deadline_seconds')::double precision)
-                    ELSE NULL
-                END
-            )
+    context = COALESCE(
+        jsonb_set(
+            COALESCE(t.context, '{}'::jsonb),
+            '{run_budget}',
+            COALESCE(
+                t.context->'run_budget',
+                $1::jsonb || jsonb_build_object(
+                    'deadline_at', CASE
+                        WHEN COALESCE(($1::jsonb->>'deadline_seconds')::bigint, 0) > 0
+                        THEN now() + make_interval(secs => ($1::jsonb->>'deadline_seconds')::double precision)
+                        ELSE NULL
+                    END
+                )
+            ),
+            true
         ),
-        true
+        t.context
     ),
     wait_reason = NULL,
     prepare_lease_expires_at = NULL,
