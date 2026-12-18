@@ -108,6 +108,11 @@ Les motifs d'échec affichés dans le journal d'exécution et dans les [Statisti
 | `cancelled` | Arrêtée manuellement, ou annulée avec un archivage ou une suppression | Rien à faire |
 | `timeout` | Dépassement de la limite de durée d'exécution configurée pour le daemon | Réduisez le périmètre de la tâche, ou ajustez `agent_timeout` du daemon |
 | `iteration_limit` | Plafond d'itérations d'une exécution atteint | Réduisez le périmètre de la tâche |
+| `turns_exhausted` | Limite de tours de l’exécution atteinte | Consultez le journal et vérifiez le budget d’exécution avant de relancer la tâche |
+| `tool_calls_exhausted` | Limite d’appels d’outils de l’exécution atteinte | Consultez le journal et vérifiez le budget d’exécution avant de relancer la tâche |
+| `tokens_exhausted` | Limite de jetons de l’exécution atteinte | Consultez le journal et vérifiez le budget d’exécution avant de relancer la tâche |
+| `no_progress` | Aucune progression dans le délai configuré | Consultez le journal et vérifiez le budget d’exécution avant de relancer la tâche |
+| `deadline_exceeded` | Échéance de l’exécution atteinte | Consultez le journal et vérifiez le budget d’exécution avant de relancer la tâche |
 | `agent_blocked` | L'agent a signalé qu'il ne peut pas continuer | Fournissez ce que son commentaire demande |
 | `api_invalid_request` | L'API de la plateforme a rejeté une requête invalide | Relancez ; signalez le problème s'il se reproduit |
 | `codex_semantic_inactivity` | Codex n'a produit aucune sortie utile pendant trop longtemps et a été jugé bloqué | Relancez, ou ajustez le délai d'inactivité de Codex |

@@ -108,6 +108,11 @@ import { RunLifecycleDemo } from "@/components/demos/run-lifecycle-demo";
 | `cancelled` | 수동으로 중지되었거나 보관 또는 삭제와 함께 취소됨 | 별도 처리 불필요 |
 | `timeout` | 데몬에 설정된 실행 시간 상한을 초과함 | 태스크 범위를 줄이거나 데몬의 `agent_timeout` 조정 |
 | `iteration_limit` | 실행 반복 횟수 상한에 도달함 | 태스크 범위 축소 |
+| `turns_exhausted` | 실행의 턴 한도에 도달함 | 다시 실행하기 전에 실행 로그와 실행 예산을 확인합니다 |
+| `tool_calls_exhausted` | 실행의 도구 호출 한도에 도달함 | 다시 실행하기 전에 실행 로그와 실행 예산을 확인합니다 |
+| `tokens_exhausted` | 실행의 토큰 한도에 도달함 | 다시 실행하기 전에 실행 로그와 실행 예산을 확인합니다 |
+| `no_progress` | 설정된 시간 내에 진행이 없었음 | 다시 실행하기 전에 실행 로그와 실행 예산을 확인합니다 |
+| `deadline_exceeded` | 실행 기한에 도달함 | 다시 실행하기 전에 실행 로그와 실행 예산을 확인합니다 |
 | `agent_blocked` | 에이전트가 계속 진행할 수 없다고 직접 보고함 | 댓글의 설명에 따라 정보 보충 |
 | `api_invalid_request` | 플랫폼 API가 잘못된 요청을 거부함 | 재시도하고 반복되면 문제 신고 |
 | `codex_semantic_inactivity` | Codex가 오랫동안 유효한 출력을 내지 않아 멈춘 것으로 판단됨 | 재시도하거나 Codex 정체 timeout 조정 |
