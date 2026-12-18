@@ -20,6 +20,7 @@ func TestCommentThreadQueuesMergeAndExecuteIndependently(t *testing.T) {
 	issueID := dbfx.Issue(t, "thread queue issue", testutil.Cols{"assignee_type": "agent", "assignee_id": agentID})
 	rootA := dbfx.Comment(t, issueID, "thread A")
 	rootB := dbfx.Comment(t, issueID, "thread B")
+	replyB := dbfx.Comment(t, issueID, "B supplement", testutil.Cols{"parent_id": rootB})
 	replyA := dbfx.Comment(t, issueID, "A supplement", testutil.Cols{"parent_id": rootA})
 	nestedA := dbfx.Comment(t, issueID, "A nested supplement", testutil.Cols{"parent_id": replyA})
 	t.Cleanup(func() { dbfx.Exec(t, "DELETE FROM agent_task_queue WHERE issue_id = $1", issueID) })
@@ -40,8 +41,9 @@ func TestCommentThreadQueuesMergeAndExecuteIndependently(t *testing.T) {
 		}
 	}
 	enqueue(rootA, false, DispatchQueued)
-	// Even a stale pending hint from another thread must not merge or defer B.
-	enqueue(rootB, true, DispatchQueued)
+	// A stale pending hint must not fold B into A. B keeps its own deferred leg.
+	enqueue(rootB, true, DispatchDeferred)
+	enqueue(replyB, false, DispatchCoalesced)
 	enqueue(replyA, true, DispatchCoalesced)
 	enqueue(nestedA, true, DispatchCoalesced)
 	tasks, err := testHandler.Queries.ListTasksByIssue(ctx, parseUUID(issueID))
@@ -62,7 +64,8 @@ func TestCommentThreadQueuesMergeAndExecuteIndependently(t *testing.T) {
 			t.Fatalf("wrong thread scope: %s", uuidToString(task.CommentThreadID))
 		}
 	}
-	if uuidToString(a.TriggerCommentID) != nestedA || len(a.CoalescedCommentIds) != 2 || len(b.CoalescedCommentIds) != 0 {
+	if uuidToString(a.TriggerCommentID) != nestedA || len(a.CoalescedCommentIds) != 2 || uuidToString(b.TriggerCommentID) != replyB || len(b.CoalescedCommentIds) != 1 ||
+		uuidToString(b.CoalescedCommentIds[0]) != rootB {
 		t.Fatalf("wrong input batches: A=%+v B=%+v", a.TriggerCommentID, b.CoalescedCommentIds)
 	}
 	claim := db.ClaimAgentTaskParams{AgentID: parseUUID(agentID), RuntimeID: parseUUID(runtimeID), PrepareLeaseSecs: 60, RuntimeStaleSecs: 120}
@@ -99,7 +102,7 @@ func TestCommentThreadQueuesMergeAndExecuteIndependently(t *testing.T) {
 		t.Fatal(err)
 	}
 	other, err := testHandler.Queries.GetAgentTask(ctx, b.ID)
-	if err != nil || other.Status != "queued" {
+	if err != nil || other.Status != "deferred" {
 		t.Fatalf("rerun disturbed thread B: %s / %v", other.Status, err)
 	}
 	if rerun.CommentThreadID != a.CommentThreadID {
@@ -109,8 +112,20 @@ func TestCommentThreadQueuesMergeAndExecuteIndependently(t *testing.T) {
 		t.Fatal(err)
 	}
 	other, err = testHandler.Queries.GetAgentTask(ctx, b.ID)
-	if err != nil || other.Status != "queued" {
+	if err != nil || other.Status != "deferred" {
 		t.Fatalf("stop disturbed thread B: %s / %v", other.Status, err)
+	}
+	promoted, err := testHandler.Queries.PromoteDueDeferredTasksForRuntime(ctx, db.PromoteDueDeferredTasksForRuntimeParams{
+		RuntimeID: parseUUID(runtimeID), RuntimeStaleSecs: 120,
+	})
+	if err != nil || len(promoted) != 1 || promoted[0].ID != b.ID {
+		t.Fatalf("promote B after slot opens: %v / %v", promoted, err)
+	}
+	claimed, err = testHandler.Queries.ClaimAgentTask(ctx, claim)
+	if err != nil || claimed.ID != b.ID || uuidToString(claimed.TriggerCommentID) != replyB ||
+		uuidToString(claimed.CommentThreadID) != rootB || len(claimed.CoalescedCommentIds) != 1 ||
+		uuidToString(claimed.CoalescedCommentIds[0]) != rootB {
+		t.Fatalf("B did not retain its own input at claim: %+v / %v", claimed, err)
 	}
 }
 
@@ -183,21 +198,43 @@ func TestDeferredCommentThreadsPromoteIndependently(t *testing.T) {
 	}
 	a, b := create(rootA), create(rootB)
 	anotherA := create(rootA)
-	promoted, err := testHandler.Queries.PromoteDueDeferredTasksForRuntime(ctx, db.PromoteDueDeferredTasksForRuntimeParams{RuntimeID: parseUUID(runtimeID), RuntimeStaleSecs: 120})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(promoted) != 2 {
-		t.Fatalf("promoted %d runs, want one per thread", len(promoted))
-	}
-	for _, id := range []string{a, b} {
-		row, err := testHandler.Queries.GetAgentTask(ctx, parseUUID(id))
-		if err != nil || row.Status != "queued" {
-			t.Fatalf("thread did not promote: %s / %v", row.Status, err)
+	params := db.PromoteDueDeferredTasksForRuntimeParams{RuntimeID: parseUUID(runtimeID), RuntimeStaleSecs: 120}
+	promote := func(wantID string) {
+		t.Helper()
+		promoted, err := testHandler.Queries.PromoteDueDeferredTasksForRuntime(ctx, params)
+		if err != nil || len(promoted) != 1 || uuidToString(promoted[0].ID) != wantID {
+			t.Fatalf("promote %s: got %v / %v", wantID, promoted, err)
+		}
+		promoted, err = testHandler.Queries.PromoteDueDeferredTasksForRuntime(ctx, params)
+		if err != nil || len(promoted) != 0 {
+			t.Fatalf("occupied queued slot accepted another task: %v / %v", promoted, err)
 		}
 	}
-	row, err := testHandler.Queries.GetAgentTask(ctx, parseUUID(anotherA))
-	if err != nil || row.Status != "deferred" {
-		t.Fatalf("second run in A must stay deferred: %s / %v", row.Status, err)
+	claimAndFinish := func(wantID, wantRoot string) {
+		t.Helper()
+		row, err := testHandler.Queries.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{
+			AgentID: parseUUID(agentID), RuntimeID: parseUUID(runtimeID), PrepareLeaseSecs: 60, RuntimeStaleSecs: 120,
+		})
+		if err != nil || uuidToString(row.ID) != wantID || uuidToString(row.TriggerCommentID) != wantRoot ||
+			uuidToString(row.CommentThreadID) != wantRoot {
+			t.Fatalf("claim %s with thread %s: got %+v / %v", wantID, wantRoot, row, err)
+		}
+		dbfx.Exec(t, "UPDATE agent_task_queue SET status='completed', completed_at=now() WHERE id=$1", wantID)
 	}
+	assertDeferred := func(id string) {
+		t.Helper()
+		row, err := testHandler.Queries.GetAgentTask(ctx, parseUUID(id))
+		if err != nil || row.Status != "deferred" {
+			t.Fatalf("task %s must stay deferred: %s / %v", id, row.Status, err)
+		}
+	}
+	promote(a)
+	assertDeferred(b)
+	assertDeferred(anotherA)
+	claimAndFinish(a, rootA)
+	promote(b)
+	assertDeferred(anotherA)
+	claimAndFinish(b, rootB)
+	promote(anotherA)
+	claimAndFinish(anotherA, rootA)
 }

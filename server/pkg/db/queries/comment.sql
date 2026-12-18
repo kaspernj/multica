@@ -439,6 +439,16 @@ WHERE c.issue_id = @issue_id
         AND bound.agent_id = @agent_id
         AND (c.author_type <> 'agent' OR s.status = 'delivered')
   )
+  -- A parked leg already owns this input. Completion of a different leg
+  -- must not replay it or change the parked run's head and attribution.
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_task_queue parked
+      WHERE parked.issue_id = c.issue_id AND parked.agent_id = @agent_id
+        AND parked.status IN ('deferred', 'queued', 'dispatched', 'running', 'waiting_local_directory')
+        AND parked.context->>'issue_queue_wait' = 'true'
+        AND parked.id IS DISTINCT FROM sqlc.narg('task_id')::uuid
+        AND (parked.trigger_comment_id = c.id OR c.id = ANY(parked.coalesced_comment_ids))
+  )
   -- An explicit member/agent cancellation acknowledges the planned input for
   -- this agent only for completing tasks already in flight at cancellation;
   -- automatic cancellations deliberately remain replayable.

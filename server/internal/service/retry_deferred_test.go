@@ -349,3 +349,102 @@ func TestFailTaskProviderNetworkBudget(t *testing.T) {
 		})
 	}
 }
+
+// A different comment thread bypasses the pre-insert successor check. The
+// queue gate must preserve both inputs without rolling back the parent failure.
+func TestFailTaskImmediateCommentRetryQueueGate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		occupied  bool
+		closed    bool
+		backoff   bool
+		wantRetry string
+	}{
+		{name: "free slot", wantRetry: "queued"},
+		{name: "occupied by another thread", occupied: true, wantRetry: "deferred"},
+		{name: "closed before failure", closed: true},
+		{name: "closed before backed-off retry", closed: true, backoff: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStaleRunFixture(t)
+			ctx := t.Context()
+			comment := f.seedComment(t, "Original failed instruction")
+			parentID := f.seedStaleRun(t, "running", time.Minute, util.UUIDToString(comment))
+			t.Cleanup(func() {
+				f.pool.Exec(context.Background(), "DELETE FROM agent_task_queue WHERE retry_of_task_id=$1", parentID)
+			})
+			reason, attempt := "timeout", 1
+			if tc.backoff {
+				reason, attempt = "agent_error.provider_network", 2
+			}
+			if _, err := f.pool.Exec(ctx, `UPDATE agent_task_queue
+				SET attempt=$3, max_attempts=2, trigger_evidence_kind='comment', trigger_evidence_ref_id=$2
+				WHERE id=$1`, parentID, comment, attempt); err != nil {
+				t.Fatal(err)
+			}
+			var occupant, otherComment pgtype.UUID
+			if tc.occupied {
+				otherComment = f.seedComment(t, "Independent queued instruction")
+				occupant = f.seedStaleRun(t, "queued", 0, util.UUIDToString(otherComment))
+			}
+			if tc.closed {
+				if _, err := f.pool.Exec(ctx, "UPDATE issue SET status='done' WHERE id=$1", f.issueID); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			_, failErr := f.svc.FailTask(ctx, parentID, "retryable failure", "", "", "", reason, false, "", "")
+			parent, err := f.svc.Queries.GetAgentTask(ctx, parentID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failErr != nil || parent.Status != "failed" || !parent.CompletedAt.Valid || parent.FailureReason.String != reason {
+				t.Fatalf("parent failure did not commit: status=%q reason=%q error=%v", parent.Status, parent.FailureReason.String, failErr)
+			}
+			var queued, children int
+			if err := f.pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status='queued'),
+				count(*) FILTER (WHERE retry_of_task_id=$2) FROM agent_task_queue WHERE issue_id=$1`,
+				f.issueID, parentID).Scan(&queued, &children); err != nil {
+				t.Fatal(err)
+			}
+			if tc.closed {
+				if queued != 0 || children != 0 {
+					t.Fatalf("closed issue has %d queued legs and %d retries", queued, children)
+				}
+				return
+			}
+			if queued != 1 || children != 1 {
+				t.Fatalf("got %d queued legs and %d retry children, want one of each", queued, children)
+			}
+			var status, evidence string
+			var trigger pgtype.UUID
+			var due bool
+			if err := f.pool.QueryRow(ctx, `SELECT status, trigger_evidence_kind, trigger_evidence_ref_id,
+				COALESCE(fire_at <= now(), false) FROM agent_task_queue WHERE retry_of_task_id=$1`,
+				parentID).Scan(&status, &evidence, &trigger, &due); err != nil {
+				t.Fatal(err)
+			}
+			if status != tc.wantRetry || evidence != "comment" || trigger != comment || due != tc.occupied {
+				t.Fatalf("retry status=%q evidence=%q/%v due=%v", status, evidence, trigger, due)
+			}
+			if tc.occupied {
+				task, err := f.svc.Queries.GetAgentTask(ctx, occupant)
+				if err != nil || task.Status != "queued" || task.TriggerCommentID != otherComment {
+					t.Fatalf("queued occupant changed: status=%q trigger=%v error=%v", task.Status, task.TriggerCommentID, err)
+				}
+				if _, err := f.pool.Exec(ctx, "UPDATE agent_task_queue SET status='completed' WHERE id=$1", occupant); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.svc.PromoteDueDeferredTasksForRuntime(ctx, parent.RuntimeID); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.pool.QueryRow(ctx, "SELECT status FROM agent_task_queue WHERE retry_of_task_id=$1", parentID).Scan(&status); err != nil {
+					t.Fatal(err)
+				}
+				if status != "queued" {
+					t.Fatalf("retry status after slot freed = %q, want queued", status)
+				}
+			}
+		})
+	}
+}
