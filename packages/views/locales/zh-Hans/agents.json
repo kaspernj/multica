@@ -998,6 +998,11 @@
     "reasons": {
       "cleanup_unconfirmed": "尚未确认进程是否已清理。请先检查后台进程，再手动重新运行任务。",
       "cleanup_blocked": "由于尚未确认先前运行的进程是否已清理，任务已被阻止。请先检查后台进程，再手动重新运行任务。",
+      "turns_exhausted": "达到运行轮次上限",
+      "tool_calls_exhausted": "达到运行的工具调用次数上限",
+      "tokens_exhausted": "达到运行的令牌上限",
+      "no_progress": "在配置的时间内没有进展",
+      "deadline_exceeded": "达到运行截止时间",
       "queued_expired": "排队已过期",
       "issue_closed": "任务已结束，运行已取消",
       "superseded_by_newer_run": "已被更新的运行取代",

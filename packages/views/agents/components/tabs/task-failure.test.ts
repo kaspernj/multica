@@ -271,7 +271,15 @@ describe("failureReasonLabel", () => {
 });
 
 describe("run outcome", () => {
-  it.each(["cleanup_unconfirmed", "cleanup_blocked"] as const)(
+  it.each([
+    "cleanup_unconfirmed",
+    "cleanup_blocked",
+    "turns_exhausted",
+    "tool_calls_exhausted",
+    "tokens_exhausted",
+    "no_progress",
+    "deadline_exceeded",
+  ] as const)(
     "localizes the failed run outcome for %s in every locale",
     (reason) => {
       for (const locale of Object.keys(AGENT_RESOURCES) as SupportedLocale[]) {
