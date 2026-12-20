@@ -1426,9 +1426,10 @@ SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
     context = COALESCE(context, '{}'::jsonb) || jsonb_build_object(
         'stale_queued_cancel', jsonb_build_object(
             'reason', 'superseded_by_newer_run',
-            'superseded_by_task_id', $1::uuid::text))
-WHERE older.issue_id = $2
-  AND older.agent_id = $3
+            'superseded_by_task_id', $1::uuid::text,
+            'superseding_transition', CASE WHEN $2::boolean THEN 'started' ELSE 'completed' END))
+WHERE older.issue_id = $3
+  AND older.agent_id = $4
   AND older.id <> $1
   AND (
       older.status = 'queued'
@@ -1441,15 +1442,37 @@ WHERE older.issue_id = $2
       SELECT newer.context->>'head_sha' FROM agent_task_queue newer
       WHERE newer.id = $1
   ), '')
+  AND (NOT $2::boolean OR (
+      older.trigger_comment_id IS NOT NULL
+      AND older.trigger_evidence_kind = 'comment'
+      AND NOT older.force_fresh_session
+      AND older.rerun_of_task_id IS NULL AND older.retry_of_task_id IS NULL
+      AND older.parent_task_id IS NULL AND older.delegated_from_task_id IS NULL
+      AND older.rule_version_id IS NULL AND older.autopilot_run_id IS NULL
+      AND older.chat_session_id IS NULL AND older.escalation_for_task_id IS NULL
+      AND COALESCE(older.context, '{}'::jsonb) <@ jsonb_build_object(
+          'head_sha', older.context->'head_sha', 'issue_queue_wait', true)
+      AND EXISTS (
+          SELECT 1 FROM agent_task_queue newer
+          WHERE newer.id = $1
+            AND newer.runtime_id = older.runtime_id
+            AND newer.originator_user_id IS NOT DISTINCT FROM older.originator_user_id
+            AND newer.accountable_user_id IS NOT DISTINCT FROM older.accountable_user_id
+            AND newer.workflow_step IS NOT DISTINCT FROM older.workflow_step
+            AND newer.squad_id IS NOT DISTINCT FROM older.squad_id
+            AND newer.is_leader_task = older.is_leader_task
+      )
+  ))
   AND older.started_at IS NULL
-  AND older.created_at < $4
-  AND (older.trigger_comment_id IS NULL OR older.trigger_comment_id = ANY($5::uuid[]))
-  AND older.coalesced_comment_ids <@ $5::uuid[]
+  AND older.created_at < $5
+  AND (older.trigger_comment_id IS NULL OR older.trigger_comment_id = ANY($6::uuid[]))
+  AND older.coalesced_comment_ids <@ $6::uuid[]
 RETURNING older.id, older.agent_id, older.issue_id, older.status, older.priority, older.dispatched_at, older.started_at, older.completed_at, older.result, older.error, older.created_at, older.context, older.runtime_id, older.session_id, older.work_dir, older.trigger_comment_id, older.chat_session_id, older.autopilot_run_id, older.attempt, older.max_attempts, older.parent_task_id, older.failure_reason, older.trigger_summary, older.force_fresh_session, older.is_leader_task, older.wait_reason, older.initiator_user_id, older.handoff_note, older.prepare_lease_expires_at, older.squad_id, older.runtime_mcp_overlay, older.escalation_for_task_id, older.fire_at, older.originator_user_id, older.runtime_connected_apps, older.coalesced_comment_ids, older.delivered_comment_ids, older.chat_input_task_id, older.chat_finalize_deferred_at, older.originator_source, older.delegated_from_task_id, older.retry_of_task_id, older.rerun_of_task_id, older.rule_version_id, older.trigger_evidence_kind, older.trigger_evidence_ref_id, older.accountable_user_id, older.session_rollout_missing, older.retired_session_id, older.quick_actions_disabled, older.regenerate_quick_actions_for, older.branch_name, older.durable_work_dir, older.channel_context_revision, older.comment_thread_id, older.cancelled_by_type, older.cancelled_by_id, older.cancelled_by_name, older.issue_snapshot, older.workflow_step
 `
 
 type CancelQueuedTasksSupersededByRunParams struct {
 	NewerTaskID         pgtype.UUID        `json:"newer_task_id"`
+	AtStart             bool               `json:"at_start"`
 	IssueID             pgtype.UUID        `json:"issue_id"`
 	AgentID             pgtype.UUID        `json:"agent_id"`
 	NewerTaskCreatedAt  pgtype.Timestamptz `json:"newer_task_created_at"`
@@ -1493,11 +1516,13 @@ type CancelQueuedTasksSupersededByRunParams struct {
 // one stays queued, claimable and dispatching, which is why it was armed.
 //
 // Scoped to one (issue, agent) pair on purpose: another agent's queued task on
-// the same card is that agent's live work. Callers run this on COMPLETION only
-// — a failed run keeps its agent's queue for the retry path.
+// the same card is that agent's live work. Start is narrower than completion:
+// require positive receipt evidence for an ordinary comment leg. Leave bare
+// assignments and any independent run instructions for the normal queue path.
 func (q *Queries) CancelQueuedTasksSupersededByRun(ctx context.Context, arg CancelQueuedTasksSupersededByRunParams) ([]AgentTaskQueue, error) {
 	rows, err := q.db.Query(ctx, cancelQueuedTasksSupersededByRun,
 		arg.NewerTaskID,
+		arg.AtStart,
 		arg.IssueID,
 		arg.AgentID,
 		arg.NewerTaskCreatedAt,
@@ -1826,6 +1851,7 @@ const claimAgentTask = `-- name: ClaimAgentTask :one
 UPDATE agent_task_queue
 SET status = 'dispatched',
     dispatched_at = now(),
+    delivered_comment_ids = '{}',
     prepare_lease_expires_at = now() + make_interval(secs => $1::double precision)
 WHERE id = (
     SELECT atq.id FROM agent_task_queue atq
@@ -8341,6 +8367,7 @@ func (q *Queries) RebindAgentBuilderRuntime(ctx context.Context, arg RebindAgent
 const reclaimStaleDispatchedTaskForRuntime = `-- name: ReclaimStaleDispatchedTaskForRuntime :one
 UPDATE agent_task_queue
 SET dispatched_at = now(),
+    delivered_comment_ids = '{}',
     prepare_lease_expires_at = now() + make_interval(secs => $2::double precision)
 WHERE id = (
     SELECT atq.id FROM agent_task_queue atq
@@ -8503,6 +8530,7 @@ WITH candidates AS MATERIALIZED (
 )
 UPDATE agent_task_queue
 SET dispatched_at = now(),
+    delivered_comment_ids = '{}',
     prepare_lease_expires_at = now() + make_interval(secs => $1::double precision)
 WHERE id IN (SELECT id FROM candidates)
 RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step

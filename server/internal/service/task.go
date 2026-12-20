@@ -4653,6 +4653,7 @@ func (s *TaskService) StartTaskForClaim(ctx context.Context, claim db.LockAgentT
 		return nil, fmt.Errorf("lock task start claim: %w", err)
 	}
 	var change *qoderIssueChange
+	var superseded []db.AgentTaskQueue
 	replay := task.Status == "running"
 	if !replay {
 		var offered TaskStartCapabilities
@@ -4668,10 +4669,15 @@ func (s *TaskService) StartTaskForClaim(ctx context.Context, claim db.LockAgentT
 		if err != nil {
 			return nil, fmt.Errorf("start claimed task: %w", err)
 		}
-	}
-	if !replay {
 		change, err = syncQoderIssue(ctx, qtx, task, false)
 		if err != nil {
+			return nil, err
+		}
+		superseded, err = cancelSupersededQueuedTasks(ctx, qtx, task, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := SettleTerminalTaskState(ctx, qtx, superseded...); err != nil {
 			return nil, err
 		}
 	}
@@ -4681,6 +4687,9 @@ func (s *TaskService) StartTaskForClaim(ctx context.Context, claim db.LockAgentT
 	s.publishQoderIssueChange(ctx, change)
 	if !replay {
 		s.taskStarted(ctx, task)
+		if len(superseded) > 0 {
+			s.BroadcastCancelledTasks(ctx, s.ResolveTaskWorkspaceID(ctx, task), superseded)
+		}
 	}
 	return &task, nil
 }
@@ -4879,7 +4888,7 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 		// same card whenever it already received everything they were going to
 		// deliver. Dropping them here — in the completion transaction, not on a
 		// timer — is what keeps a dead row from holding the next claim slot.
-		superseded, err = s.CancelSupersededQueuedTasks(ctx, qtx, t)
+		superseded, err = cancelSupersededQueuedTasks(ctx, qtx, t, false)
 		if err != nil {
 			return err
 		}

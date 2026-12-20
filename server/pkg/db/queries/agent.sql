@@ -829,8 +829,9 @@ RETURNING *;
 -- one stays queued, claimable and dispatching, which is why it was armed.
 --
 -- Scoped to one (issue, agent) pair on purpose: another agent's queued task on
--- the same card is that agent's live work. Callers run this on COMPLETION only
--- — a failed run keeps its agent's queue for the retry path.
+-- the same card is that agent's live work. Start is narrower than completion:
+-- require positive receipt evidence for an ordinary comment leg. Leave bare
+-- assignments and any independent run instructions for the normal queue path.
 UPDATE agent_task_queue AS older
 SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
     error = 'Superseded by a newer run on the same issue',
@@ -839,7 +840,8 @@ SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
     context = COALESCE(context, '{}'::jsonb) || jsonb_build_object(
         'stale_queued_cancel', jsonb_build_object(
             'reason', 'superseded_by_newer_run',
-            'superseded_by_task_id', sqlc.arg('newer_task_id')::uuid::text))
+            'superseded_by_task_id', sqlc.arg('newer_task_id')::uuid::text,
+            'superseding_transition', CASE WHEN sqlc.arg('at_start')::boolean THEN 'started' ELSE 'completed' END))
 WHERE older.issue_id = sqlc.arg('issue_id')
   AND older.agent_id = sqlc.arg('agent_id')
   AND older.id <> sqlc.arg('newer_task_id')
@@ -854,6 +856,27 @@ WHERE older.issue_id = sqlc.arg('issue_id')
       SELECT newer.context->>'head_sha' FROM agent_task_queue newer
       WHERE newer.id = sqlc.arg('newer_task_id')
   ), '')
+  AND (NOT sqlc.arg('at_start')::boolean OR (
+      older.trigger_comment_id IS NOT NULL
+      AND older.trigger_evidence_kind = 'comment'
+      AND NOT older.force_fresh_session
+      AND older.rerun_of_task_id IS NULL AND older.retry_of_task_id IS NULL
+      AND older.parent_task_id IS NULL AND older.delegated_from_task_id IS NULL
+      AND older.rule_version_id IS NULL AND older.autopilot_run_id IS NULL
+      AND older.chat_session_id IS NULL AND older.escalation_for_task_id IS NULL
+      AND COALESCE(older.context, '{}'::jsonb) <@ jsonb_build_object(
+          'head_sha', older.context->'head_sha', 'issue_queue_wait', true)
+      AND EXISTS (
+          SELECT 1 FROM agent_task_queue newer
+          WHERE newer.id = sqlc.arg('newer_task_id')
+            AND newer.runtime_id = older.runtime_id
+            AND newer.originator_user_id IS NOT DISTINCT FROM older.originator_user_id
+            AND newer.accountable_user_id IS NOT DISTINCT FROM older.accountable_user_id
+            AND newer.workflow_step IS NOT DISTINCT FROM older.workflow_step
+            AND newer.squad_id IS NOT DISTINCT FROM older.squad_id
+            AND newer.is_leader_task = older.is_leader_task
+      )
+  ))
   AND older.started_at IS NULL
   AND older.created_at < sqlc.arg('newer_task_created_at')
   AND (older.trigger_comment_id IS NULL OR older.trigger_comment_id = ANY(sqlc.arg('delivered_comment_ids')::uuid[]))
@@ -922,6 +945,7 @@ WHERE atq.id = $1 AND a.workspace_id = $2;
 UPDATE agent_task_queue
 SET status = 'dispatched',
     dispatched_at = now(),
+    delivered_comment_ids = '{}',
     prepare_lease_expires_at = now() + make_interval(secs => @prepare_lease_secs::double precision)
 WHERE id = (
     SELECT atq.id FROM agent_task_queue atq
@@ -1050,6 +1074,7 @@ RETURNING task.*;
 -- recovered delivery attempt.
 UPDATE agent_task_queue
 SET dispatched_at = now(),
+    delivered_comment_ids = '{}',
     prepare_lease_expires_at = now() + make_interval(secs => @prepare_lease_secs::double precision)
 WHERE id = (
     SELECT atq.id FROM agent_task_queue atq
@@ -1135,6 +1160,7 @@ WITH candidates AS MATERIALIZED (
 )
 UPDATE agent_task_queue
 SET dispatched_at = now(),
+    delivered_comment_ids = '{}',
     prepare_lease_expires_at = now() + make_interval(secs => @prepare_lease_secs::double precision)
 WHERE id IN (SELECT id FROM candidates)
 RETURNING *;
