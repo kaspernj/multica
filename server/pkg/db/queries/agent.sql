@@ -1620,7 +1620,10 @@ SELECT pg_advisory_xact_lock(hashtextextended(
 FROM live_issue;
 
 -- name: LockUnclaimedIssueLeg :one
-SELECT *
+SELECT id, issue_id, agent_id, status, originator_user_id, accountable_user_id,
+       runtime_mcp_overlay, runtime_connected_apps,
+       (context->>'wakeup_id' IS NOT NULL)::boolean AS wakeup_leg,
+       COALESCE(context->>'issue_queue_wait' = 'true', false)::boolean AS queue_wait
 FROM agent_task_queue
 WHERE id = $1 AND issue_id IS NOT NULL AND chat_session_id IS NULL
   AND autopilot_run_id IS NULL
@@ -1643,7 +1646,7 @@ INSERT INTO agent_task_queue (
 )
 SELECT
     sqlc.arg(new_id), p.agent_id, a.runtime_id, p.issue_id, 'queued', p.priority,
-    (COALESCE(p.context, '{}'::jsonb) - 'issue_queue_wait')
+    CASE WHEN jsonb_typeof(p.context) = 'object' THEN p.context - 'issue_queue_wait' ELSE '{}'::jsonb END
         || jsonb_build_object('rearmed_from_task_id', p.id),
     p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary, p.handoff_note,
     p.is_leader_task, p.squad_id, p.force_fresh_session, p.originator_user_id,

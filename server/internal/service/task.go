@@ -3107,7 +3107,7 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 				cancelled db.AgentTaskQueue
 				err       error
 			)
-			var rearm *db.AgentTaskQueue
+			var rearm *db.LockUnclaimedIssueLegRow
 			if opts.UserInitiated && !opts.WithdrawIssueLeg {
 				rearm, err = prepareIssueCancellation(ctx, qtx, taskID, opts.ProtectQueuedWakeLeg)
 				if err != nil {

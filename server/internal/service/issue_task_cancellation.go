@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -15,7 +14,7 @@ import (
 
 // Check eligibility again under lock so a claim racing Stop cannot re-arm a
 // prompt the daemon already received.
-func prepareIssueCancellation(ctx context.Context, q *db.Queries, id pgtype.UUID, protectWakeLeg bool) (*db.AgentTaskQueue, error) {
+func prepareIssueCancellation(ctx context.Context, q *db.Queries, id pgtype.UUID, protectWakeLeg bool) (*db.LockUnclaimedIssueLegRow, error) {
 	before, err := q.GetAgentTask(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -43,15 +42,6 @@ func prepareIssueCancellation(ctx context.Context, q *db.Queries, id pgtype.UUID
 		return nil, fmt.Errorf("lock unclaimed issue run: %w", err)
 	}
 
-	var input struct {
-		WakeupID  string `json:"wakeup_id"`
-		QueueWait bool   `json:"issue_queue_wait"`
-	}
-	if len(leg.Context) > 0 {
-		if err := json.Unmarshal(leg.Context, &input); err != nil {
-			return nil, fmt.Errorf("read unclaimed issue run input: %w", err)
-		}
-	}
 	_, err = q.LockQueuedIssueRunSurvivor(ctx, db.LockQueuedIssueRunSurvivorParams{
 		IssueID: leg.IssueID, AgentID: leg.AgentID, CancelledID: id,
 	})
@@ -61,16 +51,16 @@ func prepareIssueCancellation(ctx context.Context, q *db.Queries, id pgtype.UUID
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("check queued issue run survivor: %w", err)
 	}
-	if protectWakeLeg && input.WakeupID != "" {
+	if protectWakeLeg && leg.WakeupLeg {
 		return nil, ErrLastQueuedWakeLeg
 	}
-	if leg.Status == "queued" || input.QueueWait {
+	if leg.Status == "queued" || leg.QueueWait {
 		return &leg, nil
 	}
 	return nil, nil
 }
 
-func rearmCancelledIssueLeg(ctx context.Context, q *db.Queries, original *db.AgentTaskQueue) (db.AgentTaskQueue, error) {
+func rearmCancelledIssueLeg(ctx context.Context, q *db.Queries, original *db.LockUnclaimedIssueLegRow) (db.AgentTaskQueue, error) {
 	issue, err := q.GetIssue(ctx, original.IssueID)
 	if err != nil {
 		return db.AgentTaskQueue{}, fmt.Errorf("load issue for re-arm: %w", err)
