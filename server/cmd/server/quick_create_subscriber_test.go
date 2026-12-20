@@ -14,6 +14,70 @@ import (
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
+func TestStartQuickCreatePreservesContextWithAndWithoutRunBudget(t *testing.T) {
+	ctx := context.Background()
+	queries := db.New(testPool)
+	var agentID string
+	if err := testPool.QueryRow(ctx,
+		`SELECT id::text FROM agent WHERE workspace_id = $1 ORDER BY created_at ASC LIMIT 1`,
+		testWorkspaceID,
+	).Scan(&agentID); err != nil {
+		t.Fatalf("load fixture agent: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		runBudget []byte
+	}{
+		{name: "no budget"},
+		{name: "supplied budget", runBudget: []byte(`{"max_turns":4,"deadline_seconds":60}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, err := service.NewTaskService(queries, testPool, nil, events.New()).EnqueueQuickCreateTask(
+				ctx, parseUUID(testWorkspaceID), parseUUID(testUserID), parseUUID(agentID),
+				pgtype.UUID{}, "preserve this quick-create context", "", "",
+				pgtype.UUID{}, pgtype.UUID{}, nil,
+			)
+			if err != nil {
+				t.Fatalf("EnqueueQuickCreateTask: %v", err)
+			}
+			t.Cleanup(func() {
+				testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, task.ID)
+			})
+			if _, err := testPool.Exec(ctx,
+				`UPDATE agent_task_queue SET status = 'dispatched', dispatched_at = now() WHERE id = $1`, task.ID,
+			); err != nil {
+				t.Fatalf("dispatch task: %v", err)
+			}
+			if _, err := queries.StartAgentTaskWithSupplement(ctx, db.StartAgentTaskWithSupplementParams{
+				TaskID: task.ID, RunBudget: tc.runBudget,
+			}); err != nil {
+				t.Fatalf("StartAgentTaskWithSupplement: %v", err)
+			}
+
+			var contextJSON []byte
+			if err := testPool.QueryRow(ctx, `SELECT context FROM agent_task_queue WHERE id = $1`, task.ID).Scan(&contextJSON); err != nil {
+				t.Fatalf("read started task context: %v", err)
+			}
+			var got map[string]json.RawMessage
+			if err := json.Unmarshal(contextJSON, &got); err != nil {
+				t.Fatalf("decode task context %s: %v", contextJSON, err)
+			}
+			var contextType string
+			if err := json.Unmarshal(got["type"], &contextType); err != nil || contextType != service.QuickCreateContextType {
+				t.Fatalf("quick-create context was lost: %s", contextJSON)
+			}
+			if len(tc.runBudget) == 0 {
+				if _, ok := got["run_budget"]; ok {
+					t.Fatalf("unexpected run budget in context without a requested budget: %s", contextJSON)
+				}
+			} else if _, ok := got["run_budget"]; !ok {
+				t.Fatalf("supplied run budget missing from context: %s", contextJSON)
+			}
+		})
+	}
+}
+
 // Subscribing the quick-create requester moved OFF the completion path in
 // MUL-5483. It now happens at issue-creation time in the shared
 // delegated-subscriber rule, which resolves the human from
