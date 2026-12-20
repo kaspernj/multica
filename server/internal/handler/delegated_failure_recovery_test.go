@@ -108,18 +108,18 @@ func TestUpdateComment_RequeuesDelegatedFailureRecoverySurvivor(t *testing.T) {
 	if cancelledStatus != "cancelled" {
 		t.Fatalf("original batch status = %q, want cancelled", cancelledStatus)
 	}
-	var activeTasks int
+	var activeTasks, queuedTasks int
 	var recoveryCovered bool
 	if err := testPool.QueryRow(ctx, `
-		SELECT count(*), COALESCE(bool_or(trigger_comment_id = $3::uuid OR $3::uuid = ANY(coalesced_comment_ids)), false)
+		SELECT count(*), count(*) FILTER (WHERE status = 'queued'), COALESCE(bool_or(trigger_comment_id = $3::uuid OR $3::uuid = ANY(coalesced_comment_ids)), false)
 		FROM agent_task_queue
 		WHERE agent_id = $1 AND issue_id = $2
-		  AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory')`, coordinatorID, sourceIssueID, recoveryCommentID).
-		Scan(&activeTasks, &recoveryCovered); err != nil {
+		  AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred')`, coordinatorID, sourceIssueID, recoveryCommentID).
+		Scan(&activeTasks, &queuedTasks, &recoveryCovered); err != nil {
 		t.Fatalf("read rebuilt coordinator task: %v", err)
 	}
 	// Rebuilding an old cross-thread batch preserves both independent runs.
-	if activeTasks != 2 || !recoveryCovered {
-		t.Fatalf("rebuilt active tasks/recovery coverage = %d/%v, want 2/true", activeTasks, recoveryCovered)
+	if activeTasks != 2 || queuedTasks != 1 || !recoveryCovered {
+		t.Fatalf("rebuilt active/queued tasks and recovery coverage = %d/%d/%v, want 2/1/true", activeTasks, queuedTasks, recoveryCovered)
 	}
 }

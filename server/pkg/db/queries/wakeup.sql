@@ -153,7 +153,7 @@ UPDATE issue_wakeup_receipt SET processed_at=now() WHERE wakeup_id= @id AND proc
 -- name: AdvanceIssueWakeup :exec
 UPDATE issue_wakeup SET enabled= @enabled,next_fire_at=sqlc.narg(next_fire_at),last_task_id=COALESCE(sqlc.narg(last_task_id),last_task_id),last_error=sqlc.narg(last_error),updated_at=clock_timestamp() WHERE id= @id;
 -- name: FindPendingWakeupTask :one
-SELECT * FROM agent_task_queue WHERE context->>'wakeup_id'= @wakeup_id::text AND status IN ('queued','dispatched') ORDER BY created_at LIMIT 1 FOR UPDATE;
+SELECT * FROM agent_task_queue WHERE context->>'wakeup_id'= @wakeup_id::text AND (status IN ('queued','dispatched') OR (status = 'deferred' AND context->>'issue_queue_wait' = 'true')) ORDER BY created_at LIMIT 1 FOR UPDATE;
 
 -- name: CreateWakeupTask :one
 -- Fenced against workspace teardown: lock_task_owner_rows (migration 284)
@@ -227,7 +227,7 @@ RETURNING *;
 SELECT * FROM issue_wakeup WHERE id= @id;
 
 -- name: ReplaceWakeupEvidence :one
-UPDATE agent_task_queue SET handoff_note=sqlc.narg(handoff_note), context=COALESCE(context,'{}'::jsonb) || jsonb_build_object('wakeup_evidence', @wakeup_evidence::jsonb) WHERE id= @id AND status='queued' RETURNING *;
+UPDATE agent_task_queue SET handoff_note=sqlc.narg(handoff_note), context=COALESCE(context,'{}'::jsonb) || jsonb_build_object('wakeup_evidence', @wakeup_evidence::jsonb) WHERE id= @id AND (status = 'queued' OR (status = 'deferred' AND context->>'issue_queue_wait' = 'true')) RETURNING *;
 -- name: NoteWakeupFailure :exec
 UPDATE issue_wakeup SET last_error=sqlc.narg(last_error),updated_at=clock_timestamp() WHERE id= @id;
 -- name: TouchWakeupDispatch :exec
