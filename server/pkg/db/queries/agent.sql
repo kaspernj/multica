@@ -1644,8 +1644,7 @@ INSERT INTO agent_task_queue (
 SELECT
     sqlc.arg(new_id), p.agent_id, a.runtime_id, p.issue_id, 'queued', p.priority,
     (COALESCE(p.context, '{}'::jsonb) - 'issue_queue_wait')
-        || jsonb_build_object('rearmed_from_task_id', p.id,
-            'rearm_root_task_id', COALESCE(p.context->>'rearm_root_task_id', p.id::text)),
+        || jsonb_build_object('rearmed_from_task_id', p.id),
     p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary, p.handoff_note,
     p.is_leader_task, p.squad_id, p.force_fresh_session, p.originator_user_id,
     p.accountable_user_id, p.originator_source, sqlc.narg(runtime_mcp_overlay),
@@ -1669,8 +1668,9 @@ WHERE p.id = sqlc.arg(cancelled_id) AND p.status = 'cancelled'
       SELECT 1 FROM issue_wakeup w
       WHERE w.id::text = p.context->>'wakeup_id' AND w.issue_id = p.issue_id
         AND w.revision::text = p.context->>'wakeup_revision'
-        AND w.disabled_at IS NULL AND w.paused_reason IS NULL
-        AND (w.enabled OR (w.mode = 'once' AND w.last_task_id::text = COALESCE(p.context->>'rearm_root_task_id', p.id::text)))
+        AND w.disabled_at IS NULL
+        AND CASE WHEN w.system_rule IS NOT NULL THEN w.enabled
+            ELSE w.agent_id = p.agent_id AND w.created_by = p.originator_user_id END
   ))
   AND lock_task_owner_rows(p.agent_id, p.issue_id, a.runtime_id)
 RETURNING *;

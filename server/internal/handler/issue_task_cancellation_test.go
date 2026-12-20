@@ -18,7 +18,7 @@ func TestCancelTaskByUser_RearmsLastIssueLeg(t *testing.T) {
 		t.Skip("database not available")
 	}
 
-	for _, origin := range []string{"direct", "wakeup"} {
+	for _, origin := range []string{"direct", "wakeup", "capped_wakeup"} {
 		t.Run(origin, func(t *testing.T) {
 			ctx := context.Background()
 			agentID := createHandlerTestAgent(t, "Rearm "+origin, []byte("[]"))
@@ -42,10 +42,15 @@ func TestCancelTaskByUser_RearmsLastIssueLeg(t *testing.T) {
 				VALUES ($1, (SELECT runtime_id FROM agent WHERE id = $1), $2, 'queued', 'Continue', 'in_progress')
 				RETURNING id
 				`, agentID, issueID).Scan(&sourceTask)
-			case "wakeup":
-				rule, err := svc.Create(ctx, issue, member, pgtype.UUID{}, service.WakeupInput{
+			case "wakeup", "capped_wakeup":
+				input := service.WakeupInput{
 					AgentID: agentID, Kind: "at", Mode: "once", AfterSeconds: 3600, Instruction: "Continue",
-				})
+				}
+				if origin == "capped_wakeup" {
+					input.Kind, input.Mode, input.AfterSeconds = "event", "continuous", 0
+					input.EventTypes, input.MaxFires = []string{"comment.created"}, 1
+				}
+				rule, err := svc.Create(ctx, issue, member, pgtype.UUID{}, input)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -53,7 +58,11 @@ func TestCancelTaskByUser_RearmsLastIssueLeg(t *testing.T) {
 				if err := svc.Trigger(ctx, issue, rule.ID, member); err != nil {
 					t.Fatal(err)
 				}
-				dbfx.QueryRow(t, "SELECT last_task_id FROM issue_wakeup WHERE id=$1", rule.ID).Scan(&sourceTask)
+				var enabled bool
+				dbfx.QueryRow(t, "SELECT last_task_id,enabled FROM issue_wakeup WHERE id=$1", rule.ID).Scan(&sourceTask, &enabled)
+				if enabled {
+					t.Fatal("expected source rule to have spent its only firing")
+				}
 			}
 			countReceipt := func(taskID, event string) int {
 				return dbfx.Count(t, `SELECT count(*) FROM issue_wakeup_receipt
@@ -65,7 +74,7 @@ func TestCancelTaskByUser_RearmsLastIssueLeg(t *testing.T) {
 			}
 			cancel := func() *httptest.ResponseRecorder {
 				req := cancelTaskByUserRequest(t, testUserID, sourceTask)
-				if origin == "wakeup" {
+				if sourceRule.Valid {
 					req.URL.RawQuery = "rearm_last_wake_leg=true"
 				}
 				w := httptest.NewRecorder()
@@ -96,7 +105,7 @@ func TestCancelTaskByUser_RearmsLastIssueLeg(t *testing.T) {
 			var sameInput bool
 			dbfx.QueryRow(t, `
 				SELECT replacement.id, replacement.status,
-				    (replacement.context - 'rearmed_from_task_id' - 'rearm_root_task_id') = COALESCE(source.context, '{}'::jsonb)
+				    (replacement.context - 'rearmed_from_task_id') = COALESCE(source.context, '{}'::jsonb)
 				    AND replacement.handoff_note IS NOT DISTINCT FROM source.handoff_note
 				    AND replacement.workflow_step IS NOT DISTINCT FROM source.workflow_step
 				    AND replacement.originator_user_id IS NOT DISTINCT FROM source.originator_user_id
@@ -122,6 +131,13 @@ func TestCancelTaskByUser_RearmsLastIssueLeg(t *testing.T) {
 			}
 			if w := cancel(); w.Code != http.StatusOK || countReplacements() != 1 {
 				t.Fatalf("repeated Stop created extra work: %d %s", w.Code, w.Body.String())
+			}
+			withdraw := cancelTaskByUserRequest(t, testUserID, replacementID)
+			withdraw.URL.RawQuery = "allow_last_wake_leg=true&rearm_last_wake_leg=true"
+			w := httptest.NewRecorder()
+			testHandler.CancelTaskByUser(w, withdraw)
+			if count := dbfx.Count(t, "SELECT count(*) FROM agent_task_queue WHERE context->>'rearmed_from_task_id'=$1", replacementID); w.Code != http.StatusOK || count != 0 || taskStatus(t, replacementID) != "cancelled" {
+				t.Fatalf("intentional withdrawal: response=%d replacement count=%d", w.Code, count)
 			}
 			t.Logf("%s source %s: queued receipt=1, cancellation receipt=0; rollback preserved both; committed Stop cancellation receipt=1, replacement %s queued receipt=1", origin, sourceTask, replacementID)
 		})
