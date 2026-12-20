@@ -862,8 +862,11 @@ WITH candidate AS MATERIALIZED (
 UPDATE agent_task_queue t
 SET status = 'running',
     started_at = now(),
-    context = COALESCE(
-        jsonb_set(
+    context = CASE
+        WHEN t.context->'run_budget' IS NULL
+          AND $1::jsonb IS NULL
+        THEN COALESCE(t.context, '{}'::jsonb)
+        ELSE jsonb_set(
             COALESCE(t.context, '{}'::jsonb),
             '{run_budget}',
             COALESCE(
@@ -877,9 +880,8 @@ SET status = 'running',
                 )
             ),
             true
-        ),
-        t.context
-    ),
+        )
+    END,
     wait_reason = NULL,
     prepare_lease_expires_at = NULL,
     result = CASE WHEN $2::boolean AND candidate.provider = 'museapp'

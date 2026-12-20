@@ -108,11 +108,6 @@ Les motifs d'échec affichés dans le journal d'exécution et dans les [Statisti
 | `cancelled` | Arrêtée manuellement, ou annulée avec un archivage ou une suppression | Rien à faire |
 | `timeout` | Dépassement de la limite de durée d'exécution configurée pour le daemon | Réduisez le périmètre de la tâche, ou ajustez `agent_timeout` du daemon |
 | `iteration_limit` | Plafond d'itérations d'une exécution atteint | Réduisez le périmètre de la tâche |
-| `turns_exhausted` | Limite de tours de l’exécution atteinte | Consultez le journal et vérifiez le budget d’exécution avant de relancer la tâche |
-| `tool_calls_exhausted` | Limite d’appels d’outils de l’exécution atteinte | Consultez le journal et vérifiez le budget d’exécution avant de relancer la tâche |
-| `tokens_exhausted` | Limite de jetons de l’exécution atteinte | Consultez le journal et vérifiez le budget d’exécution avant de relancer la tâche |
-| `no_progress` | Aucune progression dans le délai configuré | Consultez le journal et vérifiez le budget d’exécution avant de relancer la tâche |
-| `deadline_exceeded` | Échéance de l’exécution atteinte | Consultez le journal et vérifiez le budget d’exécution avant de relancer la tâche |
 | `agent_blocked` | L'agent a signalé qu'il ne peut pas continuer | Fournissez ce que son commentaire demande |
 | `api_invalid_request` | L'API de la plateforme a rejeté une requête invalide | Relancez ; signalez le problème s'il se reproduit |
 | `codex_semantic_inactivity` | Codex n'a produit aucune sortie utile pendant trop longtemps et a été jugé bloqué | Relancez, ou ajustez le délai d'inactivité de Codex |
@@ -126,7 +121,11 @@ Les motifs d'échec affichés dans le journal d'exécution et dans les [Statisti
 | `invalid_task_identity` | Le daemon a refusé une exécution revendiquée dont l'identité d'agent ne correspondait plus : l'agent a changé de runtime, son enregistrement est absent ou contredit la revendication, ou le [réveil de tâche](/issue-wakeups) à l'origine de l'exécution a perdu son autorisation | Lisez l'erreur brute pour savoir quel cas s'est produit. Un changement de runtime se règle par une simple relance ; une vraie incohérence demande d'abord de réparer l'agent ou le réveil |
 | `cleanup_unconfirmed` | L'exécution s'est terminée, mais le daemon n'a pas pu confirmer que les processus d'arrière-plan de l'agent étaient arrêtés | Cherchez sur cette machine les processus encore actifs, puis relancez la tâche manuellement ; une exécution manuelle réussie lève le blocage. Jamais relancé automatiquement ; voir [Variables d'environnement](/environment-variables#configuration-du-daemon) |
 | `cleanup_blocked` | Une nouvelle exécution a été refusée parce qu'une exécution précédente du même agent sur ce runtime a laissé son nettoyage de processus non confirmé | Arrêtez les processus restants, puis relancez la tâche bloquée manuellement ; voir [Variables d'environnement](/environment-variables#configuration-du-daemon) |
-
+| `deadline_exceeded` | L’exécution a atteint son délai maximal configuré | Réduisez la portée de la tâche ou ajustez le délai configuré, puis relancez-la |
+| `no_progress` | L’exécution n’a produit aucun progrès significatif dans le délai prévu | Consultez le journal pour repérer l’étape bloquée, corrigez-la, puis relancez |
+| `tokens_exhausted` | L’exécution a consommé son budget de tokens configuré | Augmentez le budget de tokens ou réduisez la portée de la tâche, puis relancez |
+| `tool_calls_exhausted` | L’exécution a consommé son budget d’appels d’outils configuré | Augmentez ce budget ou réduisez la portée de la tâche, puis relancez |
+| `turns_exhausted` | L’exécution a consommé son budget de tours configuré | Augmentez ce budget ou réduisez la portée de la tâche, puis relancez |
 </Tab>
 <Tab value="Côté outil (agent_error.*)" id="agent-error-reasons">
 
