@@ -6374,7 +6374,8 @@ func (h *Handler) CancelTask(w http.ResponseWriter, r *http.Request) {
 		ClientSupportsDraftRestore: true,
 		CancelledBy:                h.taskCancellationActor(r.Context(), actorType, actorID),
 		UserInitiated:              true,
-		ProtectQueuedWakeLeg:       r.URL.Query().Get("allow_last_wake_leg") != "true",
+		ProtectQueuedWakeLeg:       r.URL.Query().Get("rearm_last_wake_leg") != "true",
+		WithdrawIssueLeg:           r.URL.Query().Get("allow_last_wake_leg") == "true",
 	})
 	if errors.Is(err, service.ErrLastQueuedWakeLeg) {
 		writeError(w, http.StatusConflict, err.Error())

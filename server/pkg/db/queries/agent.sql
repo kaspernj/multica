@@ -1607,14 +1607,73 @@ SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
 WHERE id = $1 AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred')
 RETURNING *;
 
--- name: LockUnclaimedIssueWakeLeg :one
-SELECT issue_id, agent_id
+-- name: LockIssueCancellationQueue :exec
+-- Match the lock order of gate_issue_task_queue (issue, then issue/agent slot).
+-- Explicit Stops on the same pair cannot both rely on the other leg surviving.
+WITH live_issue AS MATERIALIZED (
+    SELECT i.id FROM issue i WHERE i.id = sqlc.arg(issue_id)
+    FOR SHARE
+)
+SELECT pg_advisory_xact_lock(hashtextextended(
+    'issue-task-queue:' || live_issue.id || ':' || sqlc.arg(agent_id)::uuid, 0
+))
+FROM live_issue;
+
+-- name: LockUnclaimedIssueLeg :one
+SELECT *
 FROM agent_task_queue
 WHERE id = $1 AND issue_id IS NOT NULL AND chat_session_id IS NULL
-  AND context->>'wakeup_id' IS NOT NULL
+  AND autopilot_run_id IS NULL
   AND status IN ('queued', 'deferred')
   AND dispatched_at IS NULL AND started_at IS NULL
 FOR UPDATE;
+
+-- name: RearmCancelledIssueLeg :one
+-- Continue the original input and attribution without charging a retry or
+-- writing a manual rerun. The queue INSERT captures its native task.queued
+-- event in the same transaction as the original task.cancelled event.
+INSERT INTO agent_task_queue (
+    id, agent_id, runtime_id, issue_id, status, priority, context,
+    trigger_comment_id, coalesced_comment_ids, trigger_summary, handoff_note,
+    is_leader_task, squad_id, force_fresh_session, originator_user_id,
+    accountable_user_id, originator_source, runtime_mcp_overlay,
+    runtime_connected_apps, rule_version_id, delegated_from_task_id,
+    trigger_evidence_kind, trigger_evidence_ref_id, workflow_step,
+    max_attempts, attempt, parent_task_id, retry_of_task_id, rerun_of_task_id
+)
+SELECT
+    sqlc.arg(new_id), p.agent_id, a.runtime_id, p.issue_id, 'queued', p.priority,
+    (COALESCE(p.context, '{}'::jsonb) - 'issue_queue_wait')
+        || jsonb_build_object('rearmed_from_task_id', p.id,
+            'rearm_root_task_id', COALESCE(p.context->>'rearm_root_task_id', p.id::text)),
+    p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary, p.handoff_note,
+    p.is_leader_task, p.squad_id, p.force_fresh_session, p.originator_user_id,
+    p.accountable_user_id, p.originator_source, sqlc.narg(runtime_mcp_overlay),
+    sqlc.narg(runtime_connected_apps), p.rule_version_id, p.delegated_from_task_id,
+    p.trigger_evidence_kind, p.trigger_evidence_ref_id, p.workflow_step,
+    p.max_attempts, p.attempt, p.parent_task_id, p.retry_of_task_id, p.rerun_of_task_id
+FROM agent_task_queue p
+JOIN agent a ON a.id = p.agent_id
+JOIN issue i ON i.id = p.issue_id
+LEFT JOIN issue_status s ON s.workspace_id = i.workspace_id AND s.key = i.status
+WHERE p.id = sqlc.arg(cancelled_id) AND p.status = 'cancelled'
+  AND i.status NOT IN ('done', 'cancelled')
+  AND COALESCE(s.category, '') NOT IN ('done', 'closed')
+  AND a.archived_at IS NULL AND a.runtime_id IS NOT NULL
+  AND p.trigger_evidence_kind IS DISTINCT FROM 'delegated_failure'
+  AND NOT EXISTS (
+      SELECT 1 FROM unnest(p.delivered_comment_ids) AS delivered(id)
+      WHERE delivered.id = p.trigger_comment_id OR delivered.id = ANY(p.coalesced_comment_ids)
+  )
+  AND (p.context->>'wakeup_id' IS NULL OR EXISTS (
+      SELECT 1 FROM issue_wakeup w
+      WHERE w.id::text = p.context->>'wakeup_id' AND w.issue_id = p.issue_id
+        AND w.revision::text = p.context->>'wakeup_revision'
+        AND w.disabled_at IS NULL AND w.paused_reason IS NULL
+        AND (w.enabled OR (w.mode = 'once' AND w.last_task_id::text = COALESCE(p.context->>'rearm_root_task_id', p.id::text)))
+  ))
+  AND lock_task_owner_rows(p.agent_id, p.issue_id, a.runtime_id)
+RETURNING *;
 
 -- name: LockQueuedIssueRunSurvivor :one
 -- Hold the survivor until cancellation commits. A skipped row may be in the

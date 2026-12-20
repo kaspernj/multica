@@ -112,9 +112,9 @@ To see every wakeup in the workspace, open **Autopilot** and switch to the **Iss
 
 ## Stop a queued wakeup run [#stop-queued-wakeup-run]
 
-Keep automatic queue cancellation off. During a manual cleanup, cancel only a duplicate with a second unclaimed queued run for the same issue and agent. In a queue listing, the duplicate criterion is `row_number() OVER (PARTITION BY issue_id, agent_id ORDER BY created_at, id) > 1` after filtering to unclaimed queued runs. A listing is a snapshot, so a worker can claim the apparent survivor before a cancellation reaches the server.
+Keep automatic queue cancellation off. During a manual cleanup, cancel only a deferred duplicate with a surviving unclaimed queued run for the same issue and agent. A listing is a snapshot, so a worker can claim the apparent survivor before a cancellation reaches the server.
 
-On an unclaimed wakeup run, the task and issue Stop endpoints return HTTP 409 when they cannot confirm a surviving queued run for the issue and agent. For an intentional withdrawal through the API, use `allow_last_wake_leg=true`. That override ends the wakeup run without scheduling a replacement.
+On an unclaimed wakeup run, the task and issue Stop endpoints return HTTP 409 when they cannot confirm a surviving queued run for the issue and agent. Use `rearm_last_wake_leg=true` to cancel the last leg and queue its replacement in the same transaction. An explicit Stop of a last unclaimed direct-enqueue leg also queues a replacement. For an intentional withdrawal through the API, use `allow_last_wake_leg=true`. Withdrawal takes precedence if both options are supplied.
 
 ## Automatic endings and pauses [#limits]
 

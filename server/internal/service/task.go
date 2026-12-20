@@ -2946,7 +2946,7 @@ type CancelTaskResult struct {
 
 var ErrTaskNoLongerQueued = errors.New("task is no longer queued")
 
-var ErrLastQueuedWakeLeg = errors.New("cannot cancel the last unclaimed wake run for this issue and agent; pass allow_last_wake_leg=true to acknowledge the cancellation")
+var ErrLastQueuedWakeLeg = errors.New("cannot cancel the last unclaimed wake run for this issue and agent; pass rearm_last_wake_leg=true to replace it or allow_last_wake_leg=true to withdraw it")
 
 // TaskCancellationActor is the point-in-time identity written onto a task when
 // an authenticated member or agent explicitly stops it. Automatic paths leave
@@ -2987,6 +2987,8 @@ type CancelTaskOptions struct {
 	// ProtectQueuedWakeLeg applies the issue wakeup guard on explicit Stop
 	// requests. Workflow reassignment can still withdraw the prior owner's run.
 	ProtectQueuedWakeLeg bool
+	// WithdrawIssueLeg opts out of re-arming for an intentional last-leg Stop.
+	WithdrawIssueLeg bool
 }
 
 // CancelTask cancels a single task by ID for an automatic server path. It does
@@ -3065,6 +3067,7 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 		task                 db.AgentTaskQueue
 		cancelledChatMessage *CancelledChatMessageResult
 		queuedChat           []db.AgentTaskQueue
+		replacement          db.AgentTaskQueue
 		err                  error
 	)
 	if opts.QueuedOnly {
@@ -3104,20 +3107,14 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 				cancelled db.AgentTaskQueue
 				err       error
 			)
-			if opts.UserInitiated && opts.ProtectQueuedWakeLeg {
-				wakeLeg, lockErr := qtx.LockUnclaimedIssueWakeLeg(ctx, taskID)
-				if lockErr == nil {
-					_, lockErr = qtx.LockQueuedIssueRunSurvivor(ctx, db.LockQueuedIssueRunSurvivorParams{
-						IssueID: wakeLeg.IssueID, AgentID: wakeLeg.AgentID, CancelledID: taskID,
-					})
-					if errors.Is(lockErr, pgx.ErrNoRows) {
-						return ErrLastQueuedWakeLeg
-					}
-				} else if errors.Is(lockErr, pgx.ErrNoRows) {
-					lockErr = nil
+			var rearm *db.AgentTaskQueue
+			if opts.UserInitiated && !opts.WithdrawIssueLeg {
+				rearm, err = prepareIssueCancellation(ctx, qtx, taskID, opts.ProtectQueuedWakeLeg)
+				if err != nil {
+					return err
 				}
-				if lockErr != nil {
-					return fmt.Errorf("check queued wake run survivor: %w", lockErr)
+				if rearm != nil && s.TxStarter == nil {
+					return errors.New("re-arming a cancelled issue run requires a transaction")
 				}
 			}
 			if opts.UserInitiated {
@@ -3138,6 +3135,12 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 			}
 			if err != nil {
 				return err
+			}
+			if rearm != nil {
+				replacement, err = rearmCancelledIssueLeg(ctx, qtx, rearm)
+				if err != nil {
+					return err
+				}
 			}
 			task = cancelled
 			if err := qtx.MarkPiTaskProcessCleanupPending(ctx, task.ID); err != nil {
@@ -3181,6 +3184,10 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 
 	// Broadcast cancellation as a task:failed event so frontends clear the live card
 	s.broadcastTaskEvent(ctx, protocol.EventTaskCancelled, task)
+	if replacement.ID.Valid && replacement.Status == "queued" {
+		s.broadcastTaskEvent(ctx, protocol.EventTaskQueued, replacement)
+		s.NotifyTaskEnqueued(ctx, replacement)
+	}
 	s.NotifyTaskFinished(task)
 
 	return &CancelTaskResult{
