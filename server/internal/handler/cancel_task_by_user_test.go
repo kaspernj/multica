@@ -620,39 +620,45 @@ func TestCancelTaskByUser_LastQueuedWakeLeg(t *testing.T) {
 		t.Fatalf("last leg status = %q, want queued", got)
 	}
 
-	var siblingID string
+	var deferredID string
 	dbfx.QueryRow(t, `
 		INSERT INTO agent_task_queue (agent_id, runtime_id, status, priority, issue_id, context, comment_thread_id)
 		VALUES ($1, (SELECT runtime_id FROM agent WHERE id = $1), 'queued', 0, $2, jsonb_build_object('wakeup_id', gen_random_uuid()), gen_random_uuid())
 		RETURNING id
-	`, agentID, issueID).Scan(&siblingID)
-	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, siblingID) })
+	`, agentID, issueID).Scan(&deferredID)
+	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, deferredID) })
+	if got := taskStatus(t, deferredID); got != "deferred" {
+		t.Fatalf("second unclaimed leg status = %q, want deferred behind the queued leg", got)
+	}
 	claim, err := testPool.Begin(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer claim.Rollback(context.Background())
-	if _, err := claim.Exec(context.Background(), "SELECT id FROM agent_task_queue WHERE id = $1 FOR UPDATE", siblingID); err != nil {
+	if _, err := claim.Exec(context.Background(), "SELECT id FROM agent_task_queue WHERE id = $1 FOR UPDATE", taskID); err != nil {
 		t.Fatal(err)
 	}
-	if w := cancel(taskID); w.Code != http.StatusConflict {
+	if w := cancel(deferredID); w.Code != http.StatusConflict {
 		t.Fatalf("locked survivor: expected 409, got %d: %s", w.Code, w.Body.String())
 	}
 	if err := claim.Rollback(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if w := cancel(taskID); w.Code != http.StatusOK {
-		t.Fatalf("duplicate wake leg: expected 200, got %d: %s", w.Code, w.Body.String())
+	if w := cancel(deferredID); w.Code != http.StatusOK {
+		t.Fatalf("deferred wake leg with queued survivor: expected 200, got %d: %s", w.Code, w.Body.String())
 	}
-	if w := cancel(siblingID); w.Code != http.StatusConflict {
+	if got := taskStatus(t, deferredID); got != "cancelled" {
+		t.Fatalf("deferred leg status = %q, want cancelled", got)
+	}
+	if w := cancel(taskID); w.Code != http.StatusConflict {
 		t.Fatalf("surviving wake leg: expected 409, got %d: %s", w.Code, w.Body.String())
 	}
 
-	req := cancelTaskByUserRequest(t, testUserID, siblingID)
+	req := cancelTaskByUserRequest(t, testUserID, taskID)
 	req.URL.RawQuery = "allow_last_wake_leg=true"
 	w := httptest.NewRecorder()
 	testHandler.CancelTaskByUser(w, req)
-	if w.Code != http.StatusOK || taskStatus(t, siblingID) != "cancelled" {
+	if w.Code != http.StatusOK || taskStatus(t, taskID) != "cancelled" {
 		t.Fatalf("explicit override: got %d: %s", w.Code, w.Body.String())
 	}
 }
