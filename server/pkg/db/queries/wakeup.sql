@@ -134,11 +134,19 @@ SELECT * FROM issue_wakeup_receipt WHERE wakeup_id= @wakeup_id AND revision= @re
 
 -- name: DeleteExpiredWakeupReceipts :execrows
 -- Pending inputs are never expired. Bound work and avoid waiting on dispatch.
+-- A processed input is also kept while the run that consumed it can still be
+-- stopped before any daemon claims it: an explicit Stop of that run hands its
+-- inputs back to the rule, so pruning them here would leave the Stop with nothing
+-- to re-arm and the card with no wake. A row becomes expirable the moment its run
+-- is claimed, started or terminal, so the exception costs only as much retention
+-- as an unclaimed queued run lives for.
 -- MATERIALIZED evaluates the batch once. As an IN subquery, a nested-loop plan
 -- rescans it per outer row, skips the rows this DELETE already removed, and
 -- slides the LIMIT window until every expired row is gone.
 WITH batch AS MATERIALIZED (
  SELECT expired.id FROM issue_wakeup_receipt expired WHERE expired.processed_at < @cutoff
+  AND NOT EXISTS (SELECT 1 FROM agent_task_queue t WHERE t.id=expired.task_id
+    AND t.dispatched_at IS NULL AND t.started_at IS NULL AND t.status IN ('queued','deferred'))
  ORDER BY expired.processed_at,expired.id LIMIT 1000 FOR UPDATE SKIP LOCKED
 )
 DELETE FROM issue_wakeup_receipt r USING batch WHERE r.id=batch.id;
@@ -320,6 +328,37 @@ UPDATE issue_wakeup_receipt SET task_id= @task_id WHERE id=ANY(@ids::uuid[]) AND
 
 -- name: ReleaseWakeupReceipts :exec
 UPDATE issue_wakeup_receipt SET task_id=NULL WHERE id=ANY(@ids::uuid[]) AND processed_at IS NULL;
+
+-- name: RearmCancelledWakeupReceipts :execrows
+-- An explicit Stop of a run no daemon ever claimed returns the firing it was
+-- built from. Dispatch consumed these inputs when it created the run, so without
+-- this the cancellation would end the card's wake as well, with no event left to
+-- recover it. Runs inside the cancellation transaction under the rule lock.
+UPDATE issue_wakeup_receipt SET processed_at=NULL, task_id=NULL
+WHERE wakeup_id= @wakeup_id AND task_id= @task_id AND processed_at IS NOT NULL;
+
+-- name: RearmSpentOnceWakeup :execrows
+-- Starting a run is a one-time rule's single delivery, so its guard drops any
+-- input that comes back. When that delivery was the run just cancelled, nothing
+-- was ever delivered: the rule is revived only if this very run spent it and
+-- nobody turned the rule off or paused it since.
+UPDATE issue_wakeup SET enabled=true, last_task_id=NULL, updated_at=clock_timestamp()
+WHERE id= @id AND mode='once' AND last_task_id= @task_id
+  AND disabled_at IS NULL AND paused_reason IS NULL;
+
+-- name: HasUndeliveredWakeForRearm :one
+-- Asked when a Stop finds none of the cancelled run's own inputs left: does this
+-- card still hold that wake somewhere else? An input nobody has claimed yet, or
+-- another run for the same agent on the same issue no daemon has reached — the
+-- shape the platform's own join merges a firing into — both keep the card owned.
+-- With neither, refusing the cancellation is all that stands between this Stop and
+-- the silent orphan it exists to prevent.
+SELECT (
+ EXISTS (SELECT 1 FROM issue_wakeup_receipt r WHERE r.wakeup_id= @wakeup_id AND r.processed_at IS NULL)
+ OR EXISTS (SELECT 1 FROM agent_task_queue t WHERE t.issue_id= @issue_id AND t.agent_id= @agent_id
+   AND t.id <> @except_task_id AND t.status IN ('queued','deferred')
+   AND t.dispatched_at IS NULL AND t.started_at IS NULL)
+)::bool AS live;
 
 -- name: SetClaimedTaskContext :one
 -- Only the claim being answered may change its task's context.
