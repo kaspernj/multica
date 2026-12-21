@@ -45,12 +45,16 @@ func (s *TaskService) guardQuickCreateProjectAccess(ctx context.Context, workspa
 // project the run's human or the agent's owner cannot see. Projects that are
 // not private pass after one read each.
 func (s *TaskService) guardRunProjectsAccess(ctx context.Context, workspaceID pgtype.UUID, agent db.Agent, originatorUserID, accountableUserID pgtype.UUID, projectIDs ...pgtype.UUID) error {
+	return guardRunProjectsAccess(ctx, s.Queries, workspaceID, agent, originatorUserID, accountableUserID, projectIDs...)
+}
+
+func guardRunProjectsAccess(ctx context.Context, q *db.Queries, workspaceID pgtype.UUID, agent db.Agent, originatorUserID, accountableUserID pgtype.UUID, projectIDs ...pgtype.UUID) error {
 	var private []pgtype.UUID
 	for _, projectID := range projectIDs {
 		if !projectID.Valid {
 			continue
 		}
-		project, err := s.Queries.GetProjectInWorkspace(ctx, db.GetProjectInWorkspaceParams{
+		project, err := q.GetProjectInWorkspace(ctx, db.GetProjectInWorkspaceParams{
 			ID:          projectID,
 			WorkspaceID: workspaceID,
 		})
@@ -71,7 +75,7 @@ func (s *TaskService) guardRunProjectsAccess(ctx context.Context, workspaceID pg
 	if !human.Valid {
 		human = accountableUserID
 	}
-	hidden, err := projectaccess.ForPrincipals(ctx, s.Queries, workspaceID, human, agent.OwnerID)
+	hidden, err := projectaccess.ForPrincipals(ctx, q, workspaceID, human, agent.OwnerID)
 	if err != nil {
 		return fmt.Errorf("resolve project access: %w", err)
 	}

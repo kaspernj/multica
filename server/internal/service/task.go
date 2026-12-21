@@ -2946,6 +2946,8 @@ type CancelTaskResult struct {
 
 var ErrTaskNoLongerQueued = errors.New("task is no longer queued")
 
+var ErrLastQueuedWakeLeg = errors.New("cannot cancel the last unclaimed wake run for this issue and agent; pass rearm_last_wake_leg=true to replace it or allow_last_wake_leg=true to withdraw it")
+
 // TaskCancellationActor is the point-in-time identity written onto a task when
 // an authenticated member or agent explicitly stops it. Automatic paths leave
 // this empty and the SQL transition records the system actor instead.
@@ -2982,6 +2984,11 @@ type CancelTaskOptions struct {
 	// delegated-failure recovery signal planned into the task; automatic
 	// cancellations must leave that signal replayable.
 	UserInitiated bool
+	// ProtectQueuedWakeLeg applies the issue wakeup guard on explicit Stop
+	// requests. Workflow reassignment can still withdraw the prior owner's run.
+	ProtectQueuedWakeLeg bool
+	// WithdrawIssueLeg opts out of re-arming for an intentional last-leg Stop.
+	WithdrawIssueLeg bool
 }
 
 // CancelTask cancels a single task by ID for an automatic server path. It does
@@ -3001,7 +3008,7 @@ func (s *TaskService) CancelTask(ctx context.Context, taskID pgtype.UUID) (*db.A
 	return &result.Task, nil
 }
 
-// CancelTaskByUser is the explicit issue-task cancellation path. Unlike an
+// CancelTaskByUser is the terminal withdrawal path for an explicit handoff. Unlike an
 // automatic server cancellation, it terminally acknowledges any delegated-
 // failure recovery signal carried by the task so the sweeper respects the
 // user's decision instead of recreating the task.
@@ -3010,6 +3017,7 @@ func (s *TaskService) CancelTaskByUser(ctx context.Context, taskID pgtype.UUID, 
 		ClientSupportsDraftRestore: true,
 		CancelledBy:                actor,
 		UserInitiated:              true,
+		WithdrawIssueLeg:           true,
 	})
 	if err != nil {
 		return nil, err
@@ -3060,6 +3068,7 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 		task                 db.AgentTaskQueue
 		cancelledChatMessage *CancelledChatMessageResult
 		queuedChat           []db.AgentTaskQueue
+		replacement          db.AgentTaskQueue
 		err                  error
 	)
 	if opts.QueuedOnly {
@@ -3099,6 +3108,16 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 				cancelled db.AgentTaskQueue
 				err       error
 			)
+			var rearm *db.LockUnclaimedIssueLegRow
+			if opts.UserInitiated && !opts.WithdrawIssueLeg {
+				rearm, err = prepareIssueCancellation(ctx, qtx, taskID, opts.ProtectQueuedWakeLeg)
+				if err != nil {
+					return err
+				}
+				if rearm != nil && s.TxStarter == nil {
+					return errors.New("re-arming a cancelled issue run requires a transaction")
+				}
+			}
 			if opts.UserInitiated {
 				cancelled, err = qtx.CancelAgentTaskByUser(ctx, db.CancelAgentTaskByUserParams{
 					ID:              taskID,
@@ -3117,6 +3136,12 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 			}
 			if err != nil {
 				return err
+			}
+			if rearm != nil {
+				replacement, err = rearmCancelledIssueLeg(ctx, qtx, rearm)
+				if err != nil {
+					return err
+				}
 			}
 			task = cancelled
 			if err := qtx.MarkPiTaskProcessCleanupPending(ctx, task.ID); err != nil {
@@ -3160,6 +3185,10 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 
 	// Broadcast cancellation as a task:failed event so frontends clear the live card
 	s.broadcastTaskEvent(ctx, protocol.EventTaskCancelled, task)
+	if replacement.ID.Valid && replacement.Status == "queued" {
+		s.broadcastTaskEvent(ctx, protocol.EventTaskQueued, replacement)
+		s.NotifyTaskEnqueued(ctx, replacement)
+	}
 	s.NotifyTaskFinished(task)
 
 	return &CancelTaskResult{
