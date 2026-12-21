@@ -1662,6 +1662,11 @@ WHERE p.id = sqlc.arg(cancelled_id) AND p.status = 'cancelled'
   AND i.status NOT IN ('done', 'cancelled')
   AND COALESCE(s.category, '') NOT IN ('done', 'closed')
   AND a.archived_at IS NULL AND a.runtime_id IS NOT NULL
+  -- A Stop withdraws queued comment input. Wakeup-origin legs have their
+  -- own explicit re-arm path even when anchored to a comment thread.
+  AND (p.context->>'wakeup_id' IS NOT NULL OR (
+      p.trigger_comment_id IS NULL AND cardinality(p.coalesced_comment_ids) = 0
+  ))
   AND p.trigger_evidence_kind IS DISTINCT FROM 'delegated_failure'
   AND NOT EXISTS (
       SELECT 1 FROM unnest(p.delivered_comment_ids) AS delivered(id)

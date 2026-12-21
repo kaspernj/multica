@@ -3008,7 +3008,7 @@ func (s *TaskService) CancelTask(ctx context.Context, taskID pgtype.UUID) (*db.A
 	return &result.Task, nil
 }
 
-// CancelTaskByUser is the explicit issue-task cancellation path. Unlike an
+// CancelTaskByUser is the terminal withdrawal path for an explicit handoff. Unlike an
 // automatic server cancellation, it terminally acknowledges any delegated-
 // failure recovery signal carried by the task so the sweeper respects the
 // user's decision instead of recreating the task.
@@ -3017,6 +3017,7 @@ func (s *TaskService) CancelTaskByUser(ctx context.Context, taskID pgtype.UUID, 
 		ClientSupportsDraftRestore: true,
 		CancelledBy:                actor,
 		UserInitiated:              true,
+		WithdrawIssueLeg:           true,
 	})
 	if err != nil {
 		return nil, err

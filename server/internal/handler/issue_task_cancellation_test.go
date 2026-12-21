@@ -2,16 +2,36 @@ package handler
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 )
+
+type rejectIssueRearmTxStarter struct{ service.TxStarter }
+
+func (s rejectIssueRearmTxStarter) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := s.TxStarter.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return rejectIssueRearmTx{Tx: tx}, nil
+}
+
+type rejectIssueRearmTx struct{ pgx.Tx }
+
+func (tx rejectIssueRearmTx) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	if strings.Contains(query, "-- name: RearmCancelledIssueLeg :one") {
+		return errRow{err: errors.New("injected replacement insert failure")}
+	}
+	return tx.Tx.QueryRow(ctx, query, args...)
+}
 
 func TestCancelTaskByUser_RearmsLastIssueLeg(t *testing.T) {
 	if testHandler == nil {
@@ -72,33 +92,32 @@ func TestCancelTaskByUser_RearmsLastIssueLeg(t *testing.T) {
 				return dbfx.Count(t, `SELECT count(*) FROM agent_task_queue
 					WHERE context->>'rearmed_from_task_id'=$1`, sourceTask)
 			}
-			cancel := func() *httptest.ResponseRecorder {
+			cancel := func(h *Handler) *httptest.ResponseRecorder {
 				req := cancelTaskByUserRequest(t, testUserID, sourceTask)
 				if sourceRule.Valid {
 					req.URL.RawQuery = "rearm_last_wake_leg=true"
 				}
 				w := httptest.NewRecorder()
-				testHandler.CancelTaskByUser(w, req)
+				h.CancelTaskByUser(w, req)
 				return w
 			}
 			if queued, cancelled := countReceipt(sourceTask, "task.queued"), countReceipt(sourceTask, "task.cancelled"); queued != 1 || cancelled != 0 {
 				t.Fatalf("before Stop: source queued/cancelled receipts = %d/%d", queued, cancelled)
 			}
 
-			// Reject only this fixture's replacement INSERT. Stop must roll
-			// back the old row and the native cancellation receipt together.
-			dbfx.Exec(t, fmt.Sprintf(`ALTER TABLE agent_task_queue ADD CONSTRAINT test_rearm_reject
-				CHECK (context->>'rearmed_from_task_id' IS DISTINCT FROM '%s') NOT VALID`, sourceTask))
-			defer dbfx.Exec(t, "ALTER TABLE agent_task_queue DROP CONSTRAINT IF EXISTS test_rearm_reject")
-			if w := cancel(); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "test_rearm_reject") {
+			// Fail only this handler's replacement INSERT. Stop must roll
+			// back the old row and its native receipt without a table lock.
+			withFailure := *testHandler
+			withFailure.TaskService = service.NewTaskService(testHandler.Queries,
+				rejectIssueRearmTxStarter{TxStarter: testPool}, testHandler.TaskService.Hub, testHandler.TaskService.Bus)
+			if w := cancel(&withFailure); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "injected replacement insert failure") {
 				t.Fatalf("forced replacement failure: %d %s", w.Code, w.Body.String())
 			}
 			if status, cancelled, replacements := taskStatus(t, sourceTask), countReceipt(sourceTask, "task.cancelled"), countReplacements(); status != "queued" || cancelled != 0 || replacements != 0 {
 				t.Fatalf("after rollback: status=%s cancelled receipts=%d replacements=%d", status, cancelled, replacements)
 			}
-			dbfx.Exec(t, "ALTER TABLE agent_task_queue DROP CONSTRAINT test_rearm_reject")
 
-			if w := cancel(); w.Code != http.StatusOK {
+			if w := cancel(testHandler); w.Code != http.StatusOK {
 				t.Fatalf("Stop: %d %s", w.Code, w.Body.String())
 			}
 			var replacementID, replacementStatus string
@@ -129,7 +148,7 @@ func TestCancelTaskByUser_RearmsLastIssueLeg(t *testing.T) {
 					t.Fatalf("replacement rejected by wakeup claim validation: %v", err)
 				}
 			}
-			if w := cancel(); w.Code != http.StatusOK || countReplacements() != 1 {
+			if w := cancel(testHandler); w.Code != http.StatusOK || countReplacements() != 1 {
 				t.Fatalf("repeated Stop created extra work: %d %s", w.Code, w.Body.String())
 			}
 			withdraw := cancelTaskByUserRequest(t, testUserID, replacementID)
