@@ -77,13 +77,18 @@ func (p *stalledClaimPipeline) Exec(ctx context.Context) ([]redis.Cmder, error) 
 
 type claimRecoveryCacheDB struct {
 	db.DBTX
-	tasks *service.TaskService
-	cache *stalledClaimCache
+	tasks                  *service.TaskService
+	cache                  *stalledClaimCache
+	inlineRecoveryRejected bool
 }
 
 func (d *claimRecoveryCacheDB) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
 	// Only stall recovery caches, not the preceding ordinary claim operations.
 	if ctx.Err() == nil && strings.Contains(query, "-- name: RequeueAgentTaskAfterClaimFailure :one") {
+		if !d.inlineRecoveryRejected {
+			d.inlineRecoveryRejected = true
+			return errRow{err: context.DeadlineExceeded}
+		}
 		d.tasks.EmptyClaim = service.NewEmptyClaimCache(d.cache)
 		d.tasks.ReclaimCheck = service.NewReclaimCheckCache(d.cache)
 	}
@@ -221,7 +226,11 @@ func TestClaimTasksByRuntime_ResponsePrecedesRecoveryNotifications(t *testing.T)
 			taskB := seedQueuedIssueTask(t, ctx, agentB, runtimeID, issueB)
 			dbfx.Exec(t, `UPDATE agent_task_queue SET priority = 100 WHERE id = $1`, taskA)
 			h := *testHandler
-			h.Queries = db.New(&slowBatchClaimDB{DBTX: testPool, failingAgent: parseUUID(agentB)})
+			// Fail payload B at the deadline boundary without consuming the
+			// recovery window. This test exercises post-response notifications.
+			h.Queries = db.New(&slowBatchClaimDB{
+				DBTX: testPool, failingAgent: parseUUID(agentB), injectBuildDeadline: true,
+			})
 			hub := daemonws.NewHub()
 			rdb := &stalledWakeupRedis{}
 			relay := realtime.NewShardedStreamRelay(testHandler.TaskService.Hub, rdb, rdb, realtime.DefaultShardedStreamRelayConfig())
@@ -234,7 +243,9 @@ func TestClaimTasksByRuntime_ResponsePrecedesRecoveryNotifications(t *testing.T)
 			})
 			h.TaskService = service.NewTaskService(testHandler.Queries, testPool, testHandler.TaskService.Hub, bus, daemonws.NewRelayNotifier(hub, relay))
 			cache := &stalledClaimCache{}
-			h.TaskService.Queries = db.New(&claimRecoveryCacheDB{DBTX: testPool, tasks: h.TaskService, cache: cache})
+			h.TaskService.Queries = db.New(&claimRecoveryCacheDB{
+				DBTX: testPool, tasks: h.TaskService, cache: cache,
+			})
 			completed := make(chan struct{})
 			hub.SetRPCHandler(func(ctx context.Context, identity daemonws.ClientIdentity, method string, body json.RawMessage) (int, json.RawMessage, error) {
 				status, response, err := h.DaemonRPCHandler(ctx, identity, method, body)

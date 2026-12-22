@@ -15,6 +15,8 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createStore } from "zustand/vanilla";
 import { setApiInstance } from "@multica/core/api";
+import { issueStatusKeys } from "@multica/core/issue-statuses";
+import { propertyKeys } from "@multica/core/properties";
 import type { ApiClient } from "@multica/core/api/client";
 import { createAuthStore, registerAuthStore } from "@multica/core/auth";
 import {
@@ -66,6 +68,9 @@ function renderFilterMenu(props: IssueProperty[], propertyFilters: IssueViewStat
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
+  // These interaction tests start with the workspace catalogs already loaded.
+  qc.setQueryData(propertyKeys.list("ws-1"), { properties: props });
+  qc.setQueryData(issueStatusKeys.list("ws-1"), { statuses: [], categories: [], total: 0 });
   const store = createStore<IssueViewState>()(viewStoreSlice);
   store.setState({ propertyFilters });
 
@@ -107,41 +112,69 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("IssueFilterMenu select property filter", () => {
-  it.each(["select", "multi_select"])("caps %s filters at 50 including No value and permits replacement", async (type) => {
-    const property = {
-      ...textProperty("prop-services", "Services"), type,
-      config: {
-        options: Array.from({ length: 51 }, (_, i) => ({
-          id: `option-${i + 1}`, name: `Service ${i + 1}`, color: "#3b82f6",
-        })),
-      },
-    };
-    const selected = property.config.options.slice(0, 50).map((option) => option.id);
+// Find the label first so each lookup checks the accessibility of one row
+// instead of computing names and visibility across all 52 menu checkboxes.
+function propertyOption(label: HTMLElement, name: string) {
+  const item = label.closest('[role="menuitemcheckbox"]');
+  if (!(item instanceof HTMLElement)) throw new Error(`Missing checkbox for ${name}`);
+  expect(item).toBeVisible();
+  expect(item).toHaveAccessibleName(name);
+  return item;
+}
+
+describe.each(["select", "multi_select"])("IssueFilterMenu %s property filter", (type) => {
+  const property = {
+    ...textProperty("prop-services", "Services"), type,
+    config: {
+      options: Array.from({ length: 51 }, (_, i) => ({
+        id: `option-${i + 1}`, name: `Service ${i + 1}`, color: "#3b82f6",
+      })),
+    },
+  };
+  const fullSelection = property.config.options.slice(0, 50).map((option) => option.id);
+  const withNoValue = [...fullSelection.slice(0, 49), "__none__"];
+
+  async function openSelectFilter(selected: string[]) {
     const { store } = renderFilterMenu([property], { [property.id]: selected });
     fireEvent.click(screen.getByRole("button", { name: "Filter" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /Services/ }));
-    const extra = await screen.findByRole("menuitemcheckbox", { name: "Service 51" });
-    const noValue = screen.getByRole("menuitemcheckbox", { name: "No value" });
+    const trigger = screen.getByText("Services").closest('[role="menuitem"]');
+    if (!(trigger instanceof HTMLElement)) throw new Error("Missing Services submenu");
+    expect(trigger).toHaveAccessibleName(/Services/);
+    fireEvent.click(trigger);
+    return {
+      store,
+      extra: propertyOption(await screen.findByText("Service 51"), "Service 51"),
+      noValue: propertyOption(screen.getByText("No value"), "No value"),
+      lastSelected: propertyOption(screen.getByText("Service 50"), "Service 50"),
+    };
+  }
+
+  it("caps filters at 50 including No value", async () => {
+    const { store, extra, noValue, lastSelected } = await openSelectFilter(fullSelection);
     expect(extra).toHaveAttribute("aria-disabled", "true");
     expect(noValue).toHaveAttribute("aria-disabled", "true");
+    expect(lastSelected).not.toHaveAttribute("aria-disabled", "true");
     fireEvent.click(extra);
     fireEvent.click(noValue);
-    expect(store.getState().propertyFilters[property.id]).toEqual(selected);
+    expect(store.getState().propertyFilters[property.id]).toEqual(fullSelection);
+  });
 
-    const lastSelected = screen.getByRole("menuitemcheckbox", { name: "Service 50" });
-    expect(lastSelected).not.toHaveAttribute("aria-disabled", "true");
+  it("permits replacement with No value", async () => {
+    const { store, extra, noValue, lastSelected } = await openSelectFilter(fullSelection);
     fireEvent.click(lastSelected);
     expect(noValue).not.toHaveAttribute("aria-disabled", "true");
     fireEvent.click(noValue);
-    expect(store.getState().propertyFilters[property.id]).toEqual([...selected.slice(0, 49), "__none__"]);
+    expect(store.getState().propertyFilters[property.id]).toEqual(withNoValue);
     expect(extra).toHaveAttribute("aria-disabled", "true");
     expect(noValue).not.toHaveAttribute("aria-disabled", "true");
+  });
 
+  it("permits replacement of No value with an option", async () => {
+    const { store, extra, noValue, lastSelected } = await openSelectFilter(withNoValue);
     fireEvent.click(noValue);
     expect(extra).not.toHaveAttribute("aria-disabled", "true");
     fireEvent.click(extra);
-    expect(store.getState().propertyFilters[property.id]).toEqual([...selected.slice(0, 49), "option-51"]);
+    expect(store.getState().propertyFilters[property.id]).toEqual([...fullSelection.slice(0, 49), "option-51"]);
     expect(lastSelected).toHaveAttribute("aria-disabled", "true");
   });
 });
