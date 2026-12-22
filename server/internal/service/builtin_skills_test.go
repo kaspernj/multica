@@ -714,6 +714,22 @@ func TestPlatformSkillCoversPlatformContracts(t *testing.T) {
 				"Project resources are durable and affect future tasks",
 				"github_repo.resource_ref.url",
 				"resource_ref.ref",
+				// STOE-3046: which issue write starts the handler's run is now
+				// measured rather than inferred. Handler identity never
+				// suppresses it, a waiting run does, and a missing
+				// run_outcome says only that the caller learned nothing —
+				// the server dispatches before it decides whether to report.
+				// Pin the rule, its ambiguity, and the wake for a step that
+				// has no handler.
+				"neither equality suppresses the dispatch",
+				"A waiting run absorbs the next handoff",
+				"A run a wakeup rule",
+				"`run_outcome`",
+				"issue-write outcome",
+				"withheld the receipt",
+				"proves nothing on its own",
+				"multica issue rerun-task <run-id>",
+				"it replays that run's agent and trigger",
 			},
 		},
 		{
