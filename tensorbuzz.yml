@@ -85,7 +85,12 @@ builds:
       - .github/ci-paths.json
       - scripts/ci-scope.mjs
       - scripts/ci-scope.test.mjs
-    # The same isolated fixtures GitHub CI gives the backend job.
+    # Auth cache tests use a private ACL account. Lua/stream fixtures still
+    # need the dedicated Redis service and independent logical databases.
+    databases:
+      cache:
+        engine: redis
+        version: 7
     services:
       postgres:
         image: pgvector/pgvector:pg17
