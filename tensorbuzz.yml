@@ -95,6 +95,10 @@ builds:
       postgres:
         image: pgvector/pgvector:pg17
         mem_limit: 2048m
+        # This service is recreated for each CI run. DROP DATABASE forces a
+        # checkpoint for every isolated fixture; flushing hundreds of files
+        # to shared storage blocked even unrelated queries past their deadlines.
+        command: ["postgres", "-c", "fsync=off"]
         environment:
           POSTGRES_DB: multica
           POSTGRES_USER: multica
