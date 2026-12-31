@@ -540,6 +540,22 @@ func (b *piBackend) Execute(ctx context.Context, prompt string, opts ExecOptions
 	}
 	closePipes := func() {
 		closePiReadPipe(stdout)
+		// The copy goroutine owns every byte the child wrote to stderr; closing
+		// the read side first discards whatever it has not drained yet — a
+		// resume refusal included — once the child has exited and the kernel
+		// pipe buffer dies with the read descriptor. Join the copy with a
+		// bounded grace first: a healthy drain completes the join in
+		// microseconds (the child's exit already made EOF pending), and only
+		// an escaped descendant holding stderr open lets the grace elapse —
+		// the case the force close below exists for. Without the join the
+		// marker detection races the scheduler: a copy goroutine that lost
+		// its P slot to this close lost the refusal too, and the daemon saw
+		// only "exit status 1" (the GH #8082 loop this watcher exists to
+		// prevent, re-entered inside the adapter).
+		select {
+		case <-stderrDone:
+		case <-time.After(piStderrDrainGrace):
+		}
 		closePiReadPipe(stderrRead)
 	}
 	finishCleanup := func() error { return cleanup.finish(cmd, closeStdin, closePipes, grace) }
@@ -983,6 +999,15 @@ const piResumeRefusedMarker = "Stored session working directory does not exist"
 // single write at startup, so this only has to be large enough that a partial
 // flush cannot split it apart.
 const piStderrTailLimit = 8 << 10
+
+// piStderrDrainGrace bounds how long the pipe close waits for the stderr copy
+// goroutine to drain bytes the child already wrote. The copy only needs one
+// scheduling slot to do so, so a healthy drain completes the wait in
+// microseconds; the grace is a ceiling for a starved slot under load, not a
+// delay. It only elapses while a process still holds the stderr write end —
+// an escaped descendant — which is exactly the case the force close after it
+// exists for.
+const piStderrDrainGrace = 250 * time.Millisecond
 
 // piStderrWatcher tees Pi's stderr to the debug log while retaining a bounded
 // tail to test for a resume refusal. Writes arrive from the child process

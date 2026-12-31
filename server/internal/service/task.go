@@ -5786,13 +5786,22 @@ func (s *TaskService) FailTaskWithTransition(ctx context.Context, taskID pgtype.
 // never started, so there is nothing to be idempotent about, and every bundle
 // that did download is already cached on disk — a retry resumes from there
 // instead of re-fetching the whole set (MUL-5370).
+// fleet_admission_no_capacity joins that group for STOE-1760: the local Fleet
+// admission layer refused a session binding because its store is at capacity,
+// before the agent process launched. The capacity frees up on its own, so a
+// bounded retry converges. It is deliberately its own reason and NOT an entry
+// for agent_error.provider_capacity_or_rate_limit — that bucket also carries
+// genuine provider 429 / 529 rate limits, which must not be retried. This is
+// the only capacity-shaped reason on the allowlist, and it keeps the task's
+// generic max_attempts ceiling (retryAttemptCeiling does not widen it).
 var retryableReasons = map[string]bool{
-	string(taskfailure.ReasonRuntimeOffline):         true,
-	string(taskfailure.ReasonRuntimeRecovery):        true,
-	string(taskfailure.ReasonTimeout):                true,
-	"codex_semantic_inactivity":                      true,
-	string(taskfailure.ReasonAgentProviderNetwork):   true,
-	string(taskfailure.ReasonSkillBundleUnavailable): true,
+	string(taskfailure.ReasonRuntimeOffline):           true,
+	string(taskfailure.ReasonRuntimeRecovery):          true,
+	string(taskfailure.ReasonTimeout):                  true,
+	"codex_semantic_inactivity":                        true,
+	string(taskfailure.ReasonAgentProviderNetwork):     true,
+	string(taskfailure.ReasonSkillBundleUnavailable):   true,
+	string(taskfailure.ReasonFleetAdmissionNoCapacity): true,
 }
 
 // runtime_offline retries start deferred, not queued: their positive fire_at

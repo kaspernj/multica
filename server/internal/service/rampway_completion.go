@@ -76,7 +76,13 @@ func (s *TaskService) EnqueueRampwayCompletion(ctx context.Context, tx pgx.Tx, w
 	if agent.WorkspaceID != workspaceID || !agent.RuntimeID.Valid || agent.ArchivedAt.Valid {
 		return db.AgentTaskQueue{}, ErrRampwayCompletionOwner
 	}
-	if err := s.guardRunProjectAccess(ctx, issue, agent, source.OriginatorUserID, source.AccountableUserID); err != nil {
+	// The guard must read through the caller's transaction connection. This
+	// runs inside the Rampway completion transaction, which already holds the
+	// per-run advisory lock: acquiring a second pooled connection here cycles
+	// whenever the pool is exhausted by deliveries queued on that same lock
+	// (measured by TestRampwayCompletionPersistence — 8 racing deliveries on
+	// pgxpool's default MaxConns = max(4, NumCPU) deadlocked the suite).
+	if err := guardRunProjectsAccess(ctx, q, issue.WorkspaceID, agent, source.OriginatorUserID, source.AccountableUserID, issue.ProjectID); err != nil {
 		return db.AgentTaskQueue{}, err
 	}
 	evidence, err := json.Marshal(map[string]map[string]string{
