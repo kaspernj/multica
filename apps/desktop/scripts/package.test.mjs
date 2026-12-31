@@ -109,12 +109,23 @@ describe("deriveVersion (real git describe)", () => {
   function initRepo() {
     const dir = mkdtempSync(join(tmpdir(), "multica-desktop-ver-"));
     repos.push(dir);
+    // Identity and gpgsign travel as per-invocation -c flags so repo setup
+    // is two git spawns (init + commit) instead of five. Under CI load
+    // every extra subprocess widens the window in which the suite's 5s
+    // test timeout can fire; the flags only affect the invocation they
+    // ride on, so tag/describe and the later commits behave identically.
     const run = (...args) =>
-      execFileSync("git", args, { cwd: dir, encoding: "utf-8" });
+      execFileSync(
+        "git",
+        [
+          "-c", "user.email=test@multica.ai",
+          "-c", "user.name=test",
+          "-c", "commit.gpgsign=false",
+          ...args,
+        ],
+        { cwd: dir, encoding: "utf-8" },
+      );
     run("init", "-q");
-    run("config", "user.email", "test@multica.ai");
-    run("config", "user.name", "test");
-    run("config", "commit.gpgsign", "false");
     run("commit", "-q", "--allow-empty", "-m", "root");
     return { dir, run };
   }

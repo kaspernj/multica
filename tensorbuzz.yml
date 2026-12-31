@@ -222,7 +222,19 @@ builds:
       - corepack pnpm exec turbo test --filter='@multica/core' -- --maxWorkers=4
       - corepack pnpm exec turbo test --filter='@multica/ui' -- --maxWorkers=4
       - corepack pnpm exec turbo test --filter='@multica/web' -- --maxWorkers=4
-      - corepack pnpm exec turbo test --filter='@multica/desktop' -- --maxWorkers=4
+      # Gen-1 of group 76960365 at head 9c74aa62 isolated the desktop lane's
+      # single failure to one real-git test: scripts/package.test.mjs
+      # "resolves a clean semver tag to its bare version" timed out at 5000 ms
+      # — 1 of 1019 tests, while its heavier sibling (more git spawns) passed.
+      # The file measures 154 ms solo; the lane's import phase took 567 s on a
+      # stretched host, so the timeout is a spawn-window problem, not a slow
+      # test. Two levers, neither weakening: the test's initRepo now passes
+      # identity/gpgsign as per-invocation -c flags (setup spawns 5 -> 2, the
+      # failing test's window 7 -> 4 spawns), and desktop's worker cap halves
+      # to 2 — the shape views already runs — so those git subprocesses face
+      # half the concurrent transform/jsdom demand. Same test set, same
+      # default timeout, nothing skipped, weakened or xfailed.
+      - corepack pnpm exec turbo test --filter='@multica/desktop' -- --maxWorkers=2
       # The --maxWorkers=4 cap alone did not hold at head 1b14bbe6:
       # --concurrency=4 still runs four packages' vitest pools at once (measured
       # peak 26 concurrent vitest processes), and the 9-test @multica/ee suite
