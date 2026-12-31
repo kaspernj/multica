@@ -206,7 +206,13 @@ func (s *AutopilotService) AdmitAutopilotWebhookDelivery(
 	// Webhook admission has no member actor → the automation principal is this
 	// trigger's created_by (MUL-6951; see ResolveAutopilotTriggerPrincipal); the
 	// per-run reason code is not surfaced to a human here, so it is dropped.
-	if reason, _, skip := s.shouldSkipDispatch(ctx, autopilot, pgtype.UUID{}, triggerID); skip {
+	// queueOfflineWork is true here and only here: a durable webhook delivery
+	// for run_only work is retained across a merely-offline assignee runtime
+	// instead of being recorded as a permanent skip (STOE-4230). The task queue
+	// is the established waiting admission — ClaimAgentTask serves a queued
+	// task only on an online, fresh runtime — so dispatchRunOnly can hand the
+	// work to the queue and it becomes executable when the runtime returns.
+	if reason, _, skip := s.shouldSkipDispatch(ctx, autopilot, pgtype.UUID{}, triggerID, true); skip {
 		run, err := s.recordSkippedRun(
 			ctx,
 			autopilot,
@@ -590,7 +596,7 @@ func (s *AutopilotService) dispatchAutopilot(
 	actorUserID pgtype.UUID,
 	idempotencyKey string,
 ) (*db.AutopilotRun, dispatch.ReasonCode, error) {
-	if reason, code, skip := s.shouldSkipDispatch(ctx, autopilot, actorUserID, triggerID); skip {
+	if reason, code, skip := s.shouldSkipDispatch(ctx, autopilot, actorUserID, triggerID, false); skip {
 		run, err := s.recordSkippedRun(ctx, autopilot, triggerID, source, payload, plannedAt, webhookDeliveryID, reason)
 		return run, code, err
 	}
@@ -1066,7 +1072,28 @@ func (s *AutopilotService) dispatchRunOnly(ctx context.Context, ap db.Autopilot,
 		return fmt.Errorf("check agent readiness: %w", err)
 	}
 	if !verdict.Ready() {
-		return &errDispatchSkipped{reason: formatAdmissionReason(ap, verdict.Detail), code: verdict.Reason}
+		// STOE-4230: a durable webhook run_only delivery whose assignee runtime
+		// is merely offline (AgentWaitable) is queue-owned rather than skipped —
+		// including the admission-vs-dispatch gap where the runtime went offline
+		// after admission passed. Create the task now: ClaimAgentTask serves it
+		// only on an online, fresh runtime, so the work becomes executable
+		// exactly when the runtime returns, and the queue's own staleness
+		// sweeper bounds the wait if it never does. Only the webhook delivery
+		// path opts in (run.WebhookDeliveryID): manual and scheduled dispatch
+		// keep failing closed on a late readiness regression — MUL-1899's
+		// pile-up guard — and every AgentBlocked verdict (archived agent, no
+		// runtime bound, unusable runtime, denied private runtime) still skips
+		// here, so an offboarded or broken target never queues work.
+		if run.WebhookDeliveryID.Valid && verdict.Availability == AgentWaitable {
+			slog.Info("autopilot run_only: queueing webhook task for offline runtime",
+				"autopilot_id", util.UUIDToString(ap.ID),
+				"run_id", util.UUIDToString(run.ID),
+				"runtime_id", util.UUIDToString(agent.RuntimeID),
+				"reason", verdict.Detail,
+			)
+		} else {
+			return &errDispatchSkipped{reason: formatAdmissionReason(ap, verdict.Detail), code: verdict.Reason}
+		}
 	}
 
 	// Fail-closed invocation gate for squad autopilots (admission principal =
@@ -1611,7 +1638,17 @@ func (s *AutopilotService) failRun(ctx context.Context, runID pgtype.UUID, reaso
 //     scheduled run. Migration 096 removed the agent FK on autopilot, so an
 //     agent assignee being missing is now a real condition the gate must
 //     handle (previously cascade-deleted).
-func (s *AutopilotService) shouldSkipDispatch(ctx context.Context, ap db.Autopilot, actorUserID, triggerID pgtype.UUID) (string, dispatch.ReasonCode, bool) {
+//
+// queueOfflineWork opts the caller into retaining run_only work whose only
+// unmet admission element is a merely-offline (AgentWaitable) runtime, instead
+// of skipping it. Only the durable webhook delivery admission passes true
+// (STOE-4230): its work is event-shaped and bounded by real CI events, and
+// the task queue already holds queued tasks for runtimes that are merely
+// offline. Manual and scheduled dispatch keep failing closed on an offline
+// runtime — MUL-1899's pile-up guard — and every AgentBlocked verdict (no
+// runtime bound, archived agent, unusable runtime, denied private runtime)
+// still skips here regardless of the flag.
+func (s *AutopilotService) shouldSkipDispatch(ctx context.Context, ap db.Autopilot, actorUserID, triggerID pgtype.UUID, queueOfflineWork bool) (string, dispatch.ReasonCode, bool) {
 	if !ap.AssigneeID.Valid {
 		return "autopilot has no assignee", dispatch.ReasonTargetUnavailable, true
 	}
@@ -1665,6 +1702,19 @@ func (s *AutopilotService) shouldSkipDispatch(ctx context.Context, ap db.Autopil
 		// human repairs it, so a doomed issue-create is not an improvement.
 		if ap.ExecutionMode == "create_issue" && verdict.Availability == AgentWaitable {
 			slog.Info("autopilot admission: allowing create_issue dispatch for offline runtime",
+				"autopilot_id", util.UUIDToString(ap.ID),
+				"runtime_id", util.UUIDToString(agent.RuntimeID),
+				"reason", verdict.Detail,
+			)
+		} else if queueOfflineWork && ap.ExecutionMode == "run_only" && verdict.Availability == AgentWaitable {
+			// STOE-4230: a durable webhook delivery whose assignee runtime is
+			// merely offline. Recording a skipped run here was a permanent
+			// loss — the delivery answered 200, the run went terminal, and
+			// nothing re-dispatched when the runtime returned. Admit the run
+			// anyway; dispatchRunOnly hands the work to the task queue, which
+			// holds it until the runtime is healthy again. The invocation gate
+			// below still runs, so a denied trigger skips as usual.
+			slog.Info("autopilot admission: retaining run_only webhook work for offline runtime",
 				"autopilot_id", util.UUIDToString(ap.ID),
 				"runtime_id", util.UUIDToString(agent.RuntimeID),
 				"reason", verdict.Detail,
