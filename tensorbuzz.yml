@@ -210,8 +210,16 @@ builds:
       # --maxWorkers=4, same default timeout, no shard.
       - corepack pnpm exec turbo test --filter='@multica/ee' -- --maxWorkers=4
       - corepack pnpm --filter @multica/eslint-config test
-      - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=4 --shard=1/2
-      - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=4 --shard=2/2
+      # The views shard's pool stretched its heaviest user-event test past the
+      # deadline even after ee moved out: the 51-option multi-select cap test
+      # measures 2253 ms on a quiet container (45% of the 5000 ms default
+      # budget) and hit 5073 ms in the gen-2 frontend lane's views shard 1/2 —
+      # the same contention-stretch family as ee, now at host level inside the
+      # already-isolated shard. Halve the shard's parallel jsdom demand so
+      # each test finishes closer to its solo time: same test set, same 1/2
+      # and 2/2 shards, same --maxWorkers cap shape, same default timeout.
+      - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=2 --shard=1/2
+      - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=2 --shard=2/2
       # The docs site's Vitest suite (ci.yml docs-test job).
       - corepack pnpm --filter @multica/docs test
       # The frontend-quality composite action, same entry points (ci.yml
