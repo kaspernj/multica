@@ -196,7 +196,19 @@ builds:
       # the workers at CI's four and bound turbo's task concurrency like the
       # heavy invocation above. eslint-config's test script is `node --test`,
       # which rejects --maxWorkers, so it runs outside the capped invocation.
-      - corepack pnpm exec turbo test --filter='!@multica/docs' --filter='!@multica/mobile' --filter='!@multica/views' --filter='!@multica/eslint-config' --concurrency=4 -- --maxWorkers=4
+      - corepack pnpm exec turbo test --filter='!@multica/docs' --filter='!@multica/mobile' --filter='!@multica/views' --filter='!@multica/eslint-config' --filter='!@multica/ee' --concurrency=4 -- --maxWorkers=4
+      # The --maxWorkers=4 cap alone did not hold at head 1b14bbe6:
+      # --concurrency=4 still runs four packages' vitest pools at once (measured
+      # peak 26 concurrent vitest processes), and the 9-test @multica/ee suite
+      # starves beside @multica/core's 259-file pool. Measured unthrottled, that
+      # overlap already stretches ee's whole suite 4.25s -> 6.41s and its slowest
+      # user-event dropdown test 521ms -> 809ms; the lane's constrained CPU then
+      # pushes the same tests past the 5000 ms deadline (g2 at 1b14bbe6:
+      # 6389/5512/7286 ms). So @multica/ee is pulled out of the concurrent pool
+      # into its own invocation — the views/eslint-config split pattern — and
+      # runs with no other package workers: still exactly once, same
+      # --maxWorkers=4, same default timeout, no shard.
+      - corepack pnpm exec turbo test --filter='@multica/ee' -- --maxWorkers=4
       - corepack pnpm --filter @multica/eslint-config test
       - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=4 --shard=1/2
       - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=4 --shard=2/2
