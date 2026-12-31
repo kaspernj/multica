@@ -193,10 +193,36 @@ builds:
       # core. At head 689dc74ca the packages/ee suite took 5388 ms against its
       # 5000 ms default deadline — worker oversubscription, not a code
       # regression: the identical code passed on a quiet 4-core runner. Cap
-      # the workers at CI's four and bound turbo's task concurrency like the
-      # heavy invocation above. eslint-config's test script is `node --test`,
-      # which rejects --maxWorkers, so it runs outside the capped invocation.
-      - corepack pnpm exec turbo test --filter='!@multica/docs' --filter='!@multica/mobile' --filter='!@multica/views' --filter='!@multica/eslint-config' --filter='!@multica/ee' --concurrency=4 -- --maxWorkers=4
+      # the workers at CI's four. eslint-config's test script is `node --test`,
+      # which rejects --maxWorkers, so it runs outside these invocations.
+      #
+      # Gen-1 at head 4b18ffe9 proved the shared pool still stretches: the
+      # main suite (four packages in ONE pool, --concurrency=4 --maxWorkers=4
+      # = up to 16 vitest workers at once) failed 7 tests across ALL FOUR
+      # packages on pure 5000 ms timeouts — @multica/ui 4 failed/475 passed
+      # (use-context-menu-owner 6389 ms, icon-button 5708 ms, truncated-tooltip
+      # 6188 ms, dialog 6011 ms), @multica/web text-contrast 6299 ms,
+      # @multica/desktop tab-store 11115 ms (its sibling passed at 4485 ms),
+      # @multica/core terminated with ui. Root cause is host stretch, not an
+      # inherited regression and not a flake: all six named tests pass solo
+      # here (tests phase 287-655 ms = 5-13% of the 5000 ms budget), and the
+      # IDENTICAL invocation on IDENTICAL frontend code passed at head
+      # a97968f4 (gen-2, where only the views shard failed) — zero frontend
+      # files differ between the two heads. The signature is event-loop
+      # starvation on async user-event/store tests, amplified by this run's
+      # host load (the ui suite's import phase alone took 108.27 s in the
+      # lane) — the same overlap lever the ee split below removed (measured
+      # 4.25s -> 6.41s suite stretch from overlap alone), now across the whole
+      # main suite. So the ee/views isolation pattern applies to all four
+      # remaining packages: one invocation per package, sequentially, no other
+      # package's workers alive beside it. Same four test tasks (the combined
+      # invocation ran exactly 4), same --maxWorkers=4 cap, same default
+      # timeout, every test still runs exactly once; nothing skipped, weakened
+      # or xfailed.
+      - corepack pnpm exec turbo test --filter='@multica/core' -- --maxWorkers=4
+      - corepack pnpm exec turbo test --filter='@multica/ui' -- --maxWorkers=4
+      - corepack pnpm exec turbo test --filter='@multica/web' -- --maxWorkers=4
+      - corepack pnpm exec turbo test --filter='@multica/desktop' -- --maxWorkers=4
       # The --maxWorkers=4 cap alone did not hold at head 1b14bbe6:
       # --concurrency=4 still runs four packages' vitest pools at once (measured
       # peak 26 concurrent vitest processes), and the 9-test @multica/ee suite
