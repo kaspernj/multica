@@ -221,7 +221,17 @@ builds:
       # or xfailed.
       - corepack pnpm exec turbo test --filter='@multica/core' -- --maxWorkers=4
       - corepack pnpm exec turbo test --filter='@multica/ui' -- --maxWorkers=4
-      - corepack pnpm exec turbo test --filter='@multica/web' -- --maxWorkers=4
+      # @multica/web's whole-repo transparency scan ("product UI expresses
+      # text hierarchy with tokens, not transparency") is a synchronous
+      # readFileSync sweep of every source file; it is the one web test that
+      # sits close to the 5000 ms budget on a quiet host, and host-level
+      # stretch pushed it past twice — 6299 ms at head 4b18ffe9, 6422 ms at
+      # head 19a0a2c0 (1.28x budget, import phase 184 s) — while the identical
+      # code passed at head 90906a9c. Halve web's worker cap to the shape
+      # desktop and the views shards already run, so the sweep faces half the
+      # concurrent transform/jsdom demand: same test set, same default
+      # timeout, nothing skipped, weakened or xfailed.
+      - corepack pnpm exec turbo test --filter='@multica/web' -- --maxWorkers=2
       # Gen-1 of group 76960365 at head 9c74aa62 isolated the desktop lane's
       # single failure to one real-git test: scripts/package.test.mjs
       # "resolves a clean semver tag to its bare version" timed out at 5000 ms

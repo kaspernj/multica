@@ -49,7 +49,17 @@ if [ "$only" != agent ]; then
       *) regular_packages+=("$package") ;;
     esac
   done
-  "$GUARD_SCRIPT" -- go "${go_test_args[@]}" "${regular_packages[@]}"
+  # These packages carry fixed-deadline database operations the same way
+  # pkg/agent's do, and go test's package parallelism follows GOMAXPROCS: at
+  # the lane's pin of 4, four race-test binaries ran against the lane's
+  # Postgres at once. Under fleet memory contention that stretched the
+  # shared-database packages past their budgets (group 390b7606 at head
+  # 19a0a2c0: 10-minute package watchdogs, isolated migration replays
+  # SIGKILLed at their 2-minute deadline, a 90-second migration budget
+  # exceeded on a CONCURRENT index step) while the identical config passed at
+  # head 90906a9c. Cap the packages at the same -p 2 the agent half already
+  # uses for its hard deadlines; the lane's 7200s budget has the headroom.
+  "$GUARD_SCRIPT" -- go "${go_test_args[@]}" -p 2 "${regular_packages[@]}"
 fi
 
 if [ "$only" != regular ]; then
