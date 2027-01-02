@@ -680,6 +680,13 @@ func (s *AutopilotService) dispatchAutopilotRun(
 			return run, dispatchFailReasonCode(err), fmt.Errorf("dispatch create_issue: %w", err)
 		}
 	case "run_only":
+		if handled, err := s.dispatchCICompletion(ctx, autopilot, run); err != nil {
+			s.failRun(ctx, run.ID, err.Error())
+			s.captureAutopilotRunFailed(autopilot, *run, source, err.Error())
+			return run, dispatch.ReasonInternalError, fmt.Errorf("dispatch CI completion: %w", err)
+		} else if handled {
+			return run, "", nil
+		}
 		if err := s.dispatchRunOnly(ctx, autopilot, run, actorUserID); err != nil {
 			if skipped, code := s.handleDispatchSkip(ctx, autopilot, run, err); skipped != nil {
 				return skipped, code, nil
