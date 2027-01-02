@@ -85,11 +85,20 @@ builds:
       - .github/ci-paths.json
       - scripts/ci-scope.mjs
       - scripts/ci-scope.test.mjs
-    # The same isolated fixtures GitHub CI gives the backend job.
+    # Auth cache tests use a private ACL account. Lua/stream fixtures still
+    # need the dedicated Redis service and independent logical databases.
+    databases:
+      cache:
+        engine: redis
+        version: 7
     services:
       postgres:
         image: pgvector/pgvector:pg17
         mem_limit: 2048m
+        # This service is recreated for each CI run. DROP DATABASE forces a
+        # checkpoint for every isolated fixture; flushing hundreds of files
+        # to shared storage blocked even unrelated queries past their deadlines.
+        command: ["postgres", "-c", "fsync=off"]
         environment:
           POSTGRES_DB: multica
           POSTGRES_USER: multica
@@ -117,6 +126,8 @@ builds:
       GOFLAGS: -count=1
     before_install: *go_toolchain_install
     script:
+      # Auth tests must not fall through to the separate REDIS_TEST_URL service.
+      - test -n "$DB_CACHE_HOST" && test -n "$DB_CACHE_DATABASE_PREFIX" && test "$DB_CACHE_DATABASE" = 0
       - cd server && go build -race ./...
       - cd server && go build -race -tags oss ./cmd/...
       - cd server && go vet -race -tags agentintegration ./...
