@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -92,31 +92,30 @@ describe("writeThemeFolder", () => {
 });
 
 describe("watchThemeFolder", () => {
-  const changed = (onChange: () => void) =>
-    new Promise<number>((resolve) => {
-      const started = Date.now();
-      const stop = watchThemeFolder(root, () => {
-        stop();
-        onChange();
-        resolve(Date.now() - started);
-      });
-    });
+  async function reportLatency(edit: () => void) {
+    const changed = Promise.withResolvers<number>();
+    const onChange = vi.fn(() => changed.resolve(performance.now()));
+    const watcher = watchThemeFolder(root, onChange);
+    onTestFinished(watcher.stop);
+    await watcher.ready;
+    const started = performance.now();
+    edit();
+    const reported = await changed.promise;
+    expect(onChange).toHaveBeenCalledTimes(1);
+    return reported - started;
+  }
 
   it("reports an edit inside a theme, also through a symlink, within a second", async () => {
     theme(outside);
     symlinkSync(outside, join(root, "linked"));
-    const onChange = vi.fn();
-    const settled = changed(onChange);
-    await new Promise((r) => setTimeout(r, 200));
-    writeFileSync(join(outside, "theme.css"), ".theme-light { --radius: 4px; }");
-    expect(await settled).toBeLessThan(1000);
-    expect(onChange).toHaveBeenCalledTimes(1);
+    const elapsed = await reportLatency(() =>
+      writeFileSync(join(outside, "theme.css"), ".theme-light { --radius: 4px; }"),
+    );
+    expect(elapsed).toBeLessThan(1000);
   });
 
   it("reports a theme added to the folder", async () => {
-    const settled = changed(() => {});
-    await new Promise((r) => setTimeout(r, 200));
-    theme(join(root, "paper"));
-    expect(await settled).toBeLessThan(1000);
+    const elapsed = await reportLatency(() => theme(join(root, "paper")));
+    expect(elapsed).toBeLessThan(1000);
   });
 });
