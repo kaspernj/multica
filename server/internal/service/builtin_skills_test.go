@@ -714,6 +714,14 @@ func TestPlatformSkillCoversPlatformContracts(t *testing.T) {
 				"Project resources are durable and affect future tasks",
 				"github_repo.resource_ref.url",
 				"resource_ref.ref",
+				// STOE-3046: distinguish handler identity from a pending run.
+				"neither equality suppresses the dispatch",
+				"A waiting run absorbs the next handoff",
+				"A run a wakeup rule",
+				"multica issue runs <issue-id> --full-id",
+				"Verify the handoff",
+				"multica issue rerun-task <run-id>",
+				"it replays that run's agent and trigger",
 			},
 		},
 		{

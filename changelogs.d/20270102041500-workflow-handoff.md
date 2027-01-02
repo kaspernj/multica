@@ -1,0 +1,1 @@
+- Explain how to verify workflow handoffs and when a pending run already covers the next step.
