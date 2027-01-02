@@ -1021,6 +1021,13 @@
     "cancelled_by_system": "Cancelled by the system",
     "cancelled_by_actor": "Cancelled by {{name}}",
     "reasons": {
+      "cleanup_unconfirmed": "Process cleanup is unconfirmed. Check background processes before manually rerunning the task.",
+      "cleanup_blocked": "This task was blocked because process cleanup from a previous run is unconfirmed. Check background processes before manually rerunning the task.",
+      "turns_exhausted": "Reached the run’s turn limit",
+      "tool_calls_exhausted": "Reached the run’s tool-call limit",
+      "tokens_exhausted": "Reached the run’s token limit",
+      "no_progress": "No progress within the configured interval",
+      "deadline_exceeded": "Reached the run’s deadline",
       "queued_expired": "Expired in queue",
       "issue_closed": "Cancelled when the issue closed",
       "superseded_by_newer_run": "Superseded by a newer run",

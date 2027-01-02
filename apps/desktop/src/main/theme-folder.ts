@@ -133,9 +133,10 @@ export async function writeThemeFolder(
 /**
  * Watches the folder and each theme in it, following symlinks, so a theme
  * kept in its own repository and linked in reloads too. Calls `onChange`
- * once a burst of writes settles.
+ * once a burst of writes settles. `ready` resolves after initial registration;
+ * `stop` is safe even while that registration is pending.
  */
-export function watchThemeFolder(root: string, onChange: () => void): () => void {
+export function watchThemeFolder(root: string, onChange: () => void) {
   let watchers: FSWatcher[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
@@ -178,13 +179,13 @@ export function watchThemeFolder(root: string, onChange: () => void): () => void
     }, DEBOUNCE_MS);
   }
 
-  void rewatch();
-  return () => {
+  const stop = () => {
     closed = true;
     clearTimeout(timer);
     for (const watcher of watchers) watcher.close();
     watchers = [];
   };
+  return { ready: rewatch(), stop };
 }
 
 export function setupThemeFolder(): void {
@@ -197,7 +198,7 @@ export function setupThemeFolder(): void {
       for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.webContents.send(THEME_FOLDER_CHANGED_CHANNEL);
       }
-    });
+    }).stop;
     return snapshot;
   });
 
