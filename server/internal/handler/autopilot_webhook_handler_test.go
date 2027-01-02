@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -763,7 +765,13 @@ func TestWebhookHandler_ActiveDispatchesRunWithPayload(t *testing.T) {
 	}
 }
 
-func TestWebhookHandler_ActiveSkippedRunReturnsLegacyContract(t *testing.T) {
+// TestWebhookHandler_ActiveRunOnlyOfflineRuntimeRetainedAndRunsOnReconnect is
+// the STOE-4230 acceptance at the HTTP contract level: a run_only webhook whose
+// assignee runtime is merely offline must NOT be answered with a permanent
+// "skipped" run. The delivery is accepted, the run is retained, the durable
+// worker hands the work to the task queue, and the queued task becomes
+// claimable exactly when the runtime returns — once.
+func TestWebhookHandler_ActiveRunOnlyOfflineRuntimeRetainedAndRunsOnReconnect(t *testing.T) {
 	var offlineRuntimeID string
 	if err := testPool.QueryRow(context.Background(), `
 		INSERT INTO agent_runtime (
@@ -771,16 +779,116 @@ func TestWebhookHandler_ActiveSkippedRunReturnsLegacyContract(t *testing.T) {
 			device_info, metadata, owner_id, last_seen_at
 		) VALUES ($1, NULL, $2, 'cloud', $3, 'offline', $4, '{}'::jsonb, $5, now())
 		RETURNING id
-	`, testWorkspaceID, "Webhook Offline Runtime", "webhook_test_runtime", "Webhook test runtime", testUserID).Scan(&offlineRuntimeID); err != nil {
+	`, testWorkspaceID, "Webhook Retained Runtime", "webhook_test_runtime", "Webhook retained runtime", testUserID).Scan(&offlineRuntimeID); err != nil {
 		t.Fatalf("create offline runtime: %v", err)
 	}
 	t.Cleanup(func() {
 		testPool.Exec(context.Background(), `DELETE FROM agent_runtime WHERE id = $1`, offlineRuntimeID)
 	})
 
-	agentID := createWebhookTestAgent(t, "WebhookSkipped Agent")
+	agentID := createWebhookTestAgent(t, "WebhookRetained Agent")
 	if _, err := testPool.Exec(context.Background(), `UPDATE agent SET runtime_id = $1 WHERE id = $2`, offlineRuntimeID, agentID); err != nil {
 		t.Fatalf("bind offline agent runtime: %v", err)
+	}
+	apID := createWebhookTestAutopilot(t, agentID, "active", "run_only")
+	trig := createWebhookTriggerViaHandler(t, apID)
+
+	w := postWebhook(t, *trig.WebhookToken, map[string]any{"event": "demo.retained"}, nil)
+	deliveryID := requireAcceptedWebhookResponse(t, w)
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp["status"] != "accepted" {
+		t.Fatalf("offline run_only webhook must be retained, not skipped: got %#v", resp)
+	}
+	runID := resp["run_id"].(string)
+	run, err := testHandler.Queries.GetAutopilotRun(context.Background(), parseUUID(runID))
+	if err != nil {
+		t.Fatalf("load admitted run: %v", err)
+	}
+	if run.Status != "running" {
+		t.Fatalf("admitted run status: got %q want running (retained, not terminal)", run.Status)
+	}
+
+	// The durable worker owns the dispatch: it queues the task for the offline
+	// runtime instead of skipping the run.
+	delivery := processQueuedWebhookDelivery(t, deliveryID)
+	if delivery.Status != deliveryStatusDispatched || uuidToString(delivery.AutopilotRunID) != runID {
+		t.Fatalf("retained run was not linked to delivery: status=%s run_id=%s", delivery.Status, uuidToString(delivery.AutopilotRunID))
+	}
+	var taskID string
+	var taskStatus string
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT id, status FROM agent_task_queue WHERE autopilot_run_id = $1
+	`, parseUUID(runID)).Scan(&taskID, &taskStatus); err != nil {
+		t.Fatalf("load queued autopilot task: %v", err)
+	}
+	if taskStatus != "queued" {
+		t.Fatalf("task status while runtime offline: got %q want queued", taskStatus)
+	}
+	run, err = testHandler.Queries.GetAutopilotRun(context.Background(), parseUUID(runID))
+	if err != nil {
+		t.Fatalf("reload run after worker dispatch: %v", err)
+	}
+	if uuidToString(run.TaskID) != taskID {
+		t.Fatalf("run.task_id = %s, want %s", uuidToString(run.TaskID), taskID)
+	}
+
+	// While the runtime is offline the task is not claimable — the wait is
+	// real, the work is not lost.
+	if _, err := testHandler.Queries.ClaimAgentTask(context.Background(), db.ClaimAgentTaskParams{
+		PrepareLeaseSecs: 60,
+		AgentID:          parseUUID(agentID),
+		RuntimeID:        parseUUID(offlineRuntimeID),
+		RuntimeStaleSecs: 600,
+	}); err == nil {
+		t.Fatal("task must not be claimable while the runtime is offline")
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("claim while offline: %v", err)
+	}
+
+	// The runtime returns (what MarkAgentRuntimeOnlineIfOffline + heartbeat do).
+	if _, err := testPool.Exec(context.Background(), `
+		UPDATE agent_runtime SET status = 'online', last_seen_at = now() WHERE id = $1
+	`, offlineRuntimeID); err != nil {
+		t.Fatalf("flip runtime online: %v", err)
+	}
+	claimed, err := testHandler.Queries.ClaimAgentTask(context.Background(), db.ClaimAgentTaskParams{
+		PrepareLeaseSecs: 60,
+		AgentID:          parseUUID(agentID),
+		RuntimeID:        parseUUID(offlineRuntimeID),
+		RuntimeStaleSecs: 600,
+	})
+	if err != nil {
+		t.Fatalf("claim after reconnect: %v", err)
+	}
+	if uuidToString(claimed.ID) != taskID {
+		t.Fatalf("claimed task = %s, want the retained run's task %s", uuidToString(claimed.ID), taskID)
+	}
+	if claimed.Status != "dispatched" {
+		t.Fatalf("claimed task status = %q want dispatched", claimed.Status)
+	}
+	// Exactly once: the task is gone from the queue for this runtime.
+	if _, err := testHandler.Queries.ClaimAgentTask(context.Background(), db.ClaimAgentTaskParams{
+		PrepareLeaseSecs: 60,
+		AgentID:          parseUUID(agentID),
+		RuntimeID:        parseUUID(offlineRuntimeID),
+		RuntimeStaleSecs: 600,
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("second claim must find nothing, got err=%v", err)
+	}
+}
+
+// TestWebhookHandler_ActiveSkippedRunReturnsLegacyContract keeps the skipped
+// contract for a genuinely non-waitable target: an agent with no runtime bound
+// can never run work until a human binds one, so the webhook is answered
+// "skipped" and the run stays terminal — STOE-4230 retains only merely-offline
+// (AgentWaitable) runtimes.
+func TestWebhookHandler_ActiveSkippedRunReturnsLegacyContract(t *testing.T) {
+	agentID := createWebhookTestAgent(t, "WebhookSkipped Agent")
+	if _, err := testPool.Exec(context.Background(), `UPDATE agent SET runtime_id = NULL WHERE id = $1`, agentID); err != nil {
+		t.Fatalf("unbind agent runtime: %v", err)
 	}
 	apID := createWebhookTestAutopilot(t, agentID, "active", "run_only")
 	trig := createWebhookTriggerViaHandler(t, apID)
@@ -809,6 +917,16 @@ func TestWebhookHandler_ActiveSkippedRunReturnsLegacyContract(t *testing.T) {
 	delivery := processQueuedWebhookDelivery(t, deliveryID)
 	if delivery.Status != deliveryStatusDispatched || uuidToString(delivery.AutopilotRunID) != runID {
 		t.Fatalf("skipped run was not linked to delivery: status=%s run_id=%s", delivery.Status, uuidToString(delivery.AutopilotRunID))
+	}
+	// No work was queued for a target that cannot run it.
+	var taskCount int
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT count(*) FROM agent_task_queue WHERE autopilot_run_id = $1
+	`, parseUUID(runID)).Scan(&taskCount); err != nil {
+		t.Fatalf("count tasks: %v", err)
+	}
+	if taskCount != 0 {
+		t.Fatalf("non-waitable skip must not queue a task, found %d", taskCount)
 	}
 }
 

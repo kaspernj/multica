@@ -2,6 +2,9 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
+	"fmt"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -11,11 +14,31 @@ import (
 
 const redisTestDB = 11
 
-// newRedisTestClient connects to REDIS_TEST_URL, uses this package's logical
-// test DB, flushes, and skips when unset so `go test ./...` works on a stock
-// laptop without a Redis instance running.
+// TensorBuzz owns cleanup of the private account. Isolate each test inside it
+// without switching logical databases or flushing other tests' keys.
 func newRedisTestClient(t *testing.T) *redis.Client {
 	t.Helper()
+	if host, managed := os.LookupEnv("DB_CACHE_HOST"); managed {
+		prefix := os.Getenv("DB_CACHE_DATABASE_PREFIX")
+		if host == "" || prefix == "" || os.Getenv("DB_CACHE_DATABASE") != "0" {
+			t.Fatal("invalid managed Redis lease")
+		}
+		client := redis.NewClient(&redis.Options{
+			Addr:     net.JoinHostPort(host, os.Getenv("DB_CACHE_PORT")),
+			Username: os.Getenv("DB_CACHE_USERNAME"),
+			Password: os.Getenv("DB_CACHE_PASSWORD"),
+		})
+		t.Cleanup(func() {
+			if err := client.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		client.AddHook(cacheKeyPrefix(prefix + rand.Text() + ":"))
+		if err := client.Ping(t.Context()).Err(); err != nil {
+			t.Fatalf("managed Redis ping: %v", err)
+		}
+		return client
+	}
 	url := os.Getenv("REDIS_TEST_URL")
 	if url == "" {
 		t.Skip("REDIS_TEST_URL not set")
@@ -38,6 +61,27 @@ func newRedisTestClient(t *testing.T) *redis.Client {
 		rdb.Close()
 	})
 	return rdb
+}
+
+// The auth caches use only single-key reads, writes, expirations and deletes.
+// Leave connection setup commands alone. Redis enforces the outer prefix.
+type cacheKeyPrefix string
+
+func (p cacheKeyPrefix) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (p cacheKeyPrefix) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (p cacheKeyPrefix) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		switch cmd.Name() {
+		case "get", "set", "ttl", "del":
+			args := cmd.Args()
+			args[1] = fmt.Sprint(p, args[1])
+		}
+		return next(ctx, cmd)
+	}
 }
 
 func TestPATCache_NilSafe(t *testing.T) {

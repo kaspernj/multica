@@ -36,39 +36,26 @@ func cancelUnstartedTasksForTerminalIssue(ctx context.Context, q *db.Queries, is
 	return cancelled, nil
 }
 
-// CancelSupersededQueuedTasks cancels the queued rows an agent still holds on a
-// card that a run of its own has already overtaken, and returns them for the
-// caller to settle and broadcast.
+// cancelSupersededQueuedTasks uses the claim's durable delivery receipt, never
+// the enqueue-time comment plan. A missing trigger or coalesced comment must
+// stay queued: completion replay cannot recover instructions which predate
+// the newer run. A wakeup, manual rerun or other separate instruction has no
+// equivalent comment receipt and must not be retired on start.
 //
-// "Overtaken" is deliberately narrower than "a newer run finished": a row is
-// only dropped when the finished run provably received everything that row was
-// going to deliver. A queued row whose trigger or coalesced comments are absent
-// from the finished run's delivered_comment_ids receipt still owes those
-// instructions to the thread, and reconcileCommentsOnCompletion cannot repay
-// them — its replay window starts at the finished run's creation time, so an
-// older comment is outside it and cancelling the row would silently lose a
-// member's instruction. A wakeup-backed row is excluded outright for the same
-// reason in a sharper form: its instruction rides in handoff_note and context,
-// not in a comment id, so a mirror wake with no trigger comment satisfies the
-// receipt fence vacuously and would be cancelled without any run ever reading
-// it. Rows that carry no comment input and no wakeup context (an assignment or
-// rerun promise) are the ones a newer completed pass genuinely replaces, and
-// those are exactly what the fence keeps.
-//
-// It runs inside the completing run's transaction so the completion and the
-// cleanup commit together: a cancel that failed after the completion committed
-// could never be repaired by a later pass, because the superseding run is
-// already terminal.
-func (s *TaskService) CancelSupersededQueuedTasks(ctx context.Context, qtx *db.Queries, completed db.AgentTaskQueue) ([]db.AgentTaskQueue, error) {
-	if !completed.IssueID.Valid || !completed.CreatedAt.Valid {
+// The claim-aware start path calls this only after winning the transition
+// for the same dispatch generation. Legacy starts cannot prove which claim
+// the daemon acknowledged and leave this cleanup to completion.
+func cancelSupersededQueuedTasks(ctx context.Context, qtx *db.Queries, newer db.AgentTaskQueue, atStart bool) ([]db.AgentTaskQueue, error) {
+	if !newer.IssueID.Valid || !newer.CreatedAt.Valid || (atStart && len(newer.DeliveredCommentIds) == 0) {
 		return nil, nil
 	}
 	cancelled, err := qtx.CancelQueuedTasksSupersededByRun(ctx, db.CancelQueuedTasksSupersededByRunParams{
-		IssueID:             completed.IssueID,
-		AgentID:             completed.AgentID,
-		NewerTaskID:         completed.ID,
-		NewerTaskCreatedAt:  completed.CreatedAt,
-		DeliveredCommentIds: completed.DeliveredCommentIds,
+		AtStart:             atStart,
+		IssueID:             newer.IssueID,
+		AgentID:             newer.AgentID,
+		NewerTaskID:         newer.ID,
+		NewerTaskCreatedAt:  newer.CreatedAt,
+		DeliveredCommentIds: newer.DeliveredCommentIds,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("cancel superseded queued tasks: %w", err)

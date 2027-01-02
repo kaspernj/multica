@@ -85,11 +85,20 @@ builds:
       - .github/ci-paths.json
       - scripts/ci-scope.mjs
       - scripts/ci-scope.test.mjs
-    # The same isolated fixtures GitHub CI gives the backend job.
+    # Auth cache tests use a private ACL account. Lua/stream fixtures still
+    # need the dedicated Redis service and independent logical databases.
+    databases:
+      cache:
+        engine: redis
+        version: 7
     services:
       postgres:
         image: pgvector/pgvector:pg17
         mem_limit: 2048m
+        # This service is recreated for each CI run. DROP DATABASE forces a
+        # checkpoint for every isolated fixture; flushing hundreds of files
+        # to shared storage blocked even unrelated queries past their deadlines.
+        command: ["postgres", "-c", "fsync=off"]
         environment:
           POSTGRES_DB: multica
           POSTGRES_USER: multica
@@ -117,6 +126,8 @@ builds:
       GOFLAGS: -count=1
     before_install: *go_toolchain_install
     script:
+      # Auth tests must not fall through to the separate REDIS_TEST_URL service.
+      - test -n "$DB_CACHE_HOST" && test -n "$DB_CACHE_DATABASE_PREFIX" && test "$DB_CACHE_DATABASE" = 0
       - cd server && go build -race ./...
       - cd server && go build -race -tags oss ./cmd/...
       - cd server && go vet -race -tags agentintegration ./...
@@ -193,13 +204,81 @@ builds:
       # core. At head 689dc74ca the packages/ee suite took 5388 ms against its
       # 5000 ms default deadline — worker oversubscription, not a code
       # regression: the identical code passed on a quiet 4-core runner. Cap
-      # the workers at CI's four and bound turbo's task concurrency like the
-      # heavy invocation above. eslint-config's test script is `node --test`,
-      # which rejects --maxWorkers, so it runs outside the capped invocation.
-      - corepack pnpm exec turbo test --filter='!@multica/docs' --filter='!@multica/mobile' --filter='!@multica/views' --filter='!@multica/eslint-config' --concurrency=4 -- --maxWorkers=4
+      # the workers at CI's four. eslint-config's test script is `node --test`,
+      # which rejects --maxWorkers, so it runs outside these invocations.
+      #
+      # Gen-1 at head 4b18ffe9 proved the shared pool still stretches: the
+      # main suite (four packages in ONE pool, --concurrency=4 --maxWorkers=4
+      # = up to 16 vitest workers at once) failed 7 tests across ALL FOUR
+      # packages on pure 5000 ms timeouts — @multica/ui 4 failed/475 passed
+      # (use-context-menu-owner 6389 ms, icon-button 5708 ms, truncated-tooltip
+      # 6188 ms, dialog 6011 ms), @multica/web text-contrast 6299 ms,
+      # @multica/desktop tab-store 11115 ms (its sibling passed at 4485 ms),
+      # @multica/core terminated with ui. Root cause is host stretch, not an
+      # inherited regression and not a flake: all six named tests pass solo
+      # here (tests phase 287-655 ms = 5-13% of the 5000 ms budget), and the
+      # IDENTICAL invocation on IDENTICAL frontend code passed at head
+      # a97968f4 (gen-2, where only the views shard failed) — zero frontend
+      # files differ between the two heads. The signature is event-loop
+      # starvation on async user-event/store tests, amplified by this run's
+      # host load (the ui suite's import phase alone took 108.27 s in the
+      # lane) — the same overlap lever the ee split below removed (measured
+      # 4.25s -> 6.41s suite stretch from overlap alone), now across the whole
+      # main suite. So the ee/views isolation pattern applies to all four
+      # remaining packages: one invocation per package, sequentially, no other
+      # package's workers alive beside it. Same four test tasks (the combined
+      # invocation ran exactly 4), same --maxWorkers=4 cap, same default
+      # timeout, every test still runs exactly once; nothing skipped, weakened
+      # or xfailed.
+      - corepack pnpm exec turbo test --filter='@multica/core' -- --maxWorkers=4
+      - corepack pnpm exec turbo test --filter='@multica/ui' -- --maxWorkers=4
+      # @multica/web's whole-repo transparency scan ("product UI expresses
+      # text hierarchy with tokens, not transparency") is a synchronous
+      # readFileSync sweep of every source file; it is the one web test that
+      # sits close to the 5000 ms budget on a quiet host, and host-level
+      # stretch pushed it past twice — 6299 ms at head 4b18ffe9, 6422 ms at
+      # head 19a0a2c0 (1.28x budget, import phase 184 s) — while the identical
+      # code passed at head 90906a9c. Halve web's worker cap to the shape
+      # desktop and the views shards already run, so the sweep faces half the
+      # concurrent transform/jsdom demand: same test set, same default
+      # timeout, nothing skipped, weakened or xfailed.
+      - corepack pnpm exec turbo test --filter='@multica/web' -- --maxWorkers=2
+      # Gen-1 of group 76960365 at head 9c74aa62 isolated the desktop lane's
+      # single failure to one real-git test: scripts/package.test.mjs
+      # "resolves a clean semver tag to its bare version" timed out at 5000 ms
+      # — 1 of 1019 tests, while its heavier sibling (more git spawns) passed.
+      # The file measures 154 ms solo; the lane's import phase took 567 s on a
+      # stretched host, so the timeout is a spawn-window problem, not a slow
+      # test. Two levers, neither weakening: the test's initRepo now passes
+      # identity/gpgsign as per-invocation -c flags (setup spawns 5 -> 2, the
+      # failing test's window 7 -> 4 spawns), and desktop's worker cap halves
+      # to 2 — the shape views already runs — so those git subprocesses face
+      # half the concurrent transform/jsdom demand. Same test set, same
+      # default timeout, nothing skipped, weakened or xfailed.
+      - corepack pnpm exec turbo test --filter='@multica/desktop' -- --maxWorkers=2
+      # The --maxWorkers=4 cap alone did not hold at head 1b14bbe6:
+      # --concurrency=4 still runs four packages' vitest pools at once (measured
+      # peak 26 concurrent vitest processes), and the 9-test @multica/ee suite
+      # starves beside @multica/core's 259-file pool. Measured unthrottled, that
+      # overlap already stretches ee's whole suite 4.25s -> 6.41s and its slowest
+      # user-event dropdown test 521ms -> 809ms; the lane's constrained CPU then
+      # pushes the same tests past the 5000 ms deadline (g2 at 1b14bbe6:
+      # 6389/5512/7286 ms). So @multica/ee is pulled out of the concurrent pool
+      # into its own invocation — the views/eslint-config split pattern — and
+      # runs with no other package workers: still exactly once, same
+      # --maxWorkers=4, same default timeout, no shard.
+      - corepack pnpm exec turbo test --filter='@multica/ee' -- --maxWorkers=4
       - corepack pnpm --filter @multica/eslint-config test
-      - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=4 --shard=1/2
-      - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=4 --shard=2/2
+      # The views shard's pool stretched its heaviest user-event test past the
+      # deadline even after ee moved out: the 51-option multi-select cap test
+      # measures 2253 ms on a quiet container (45% of the 5000 ms default
+      # budget) and hit 5073 ms in the gen-2 frontend lane's views shard 1/2 —
+      # the same contention-stretch family as ee, now at host level inside the
+      # already-isolated shard. Halve the shard's parallel jsdom demand so
+      # each test finishes closer to its solo time: same test set, same 1/2
+      # and 2/2 shards, same --maxWorkers cap shape, same default timeout.
+      - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=2 --shard=1/2
+      - corepack pnpm exec turbo test --filter='@multica/views' -- --maxWorkers=2 --shard=2/2
       # The docs site's Vitest suite (ci.yml docs-test job).
       - corepack pnpm --filter @multica/docs test
       # The frontend-quality composite action, same entry points (ci.yml

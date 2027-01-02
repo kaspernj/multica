@@ -2,11 +2,13 @@ package testutil
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +16,45 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+var (
+	testMigratorOnce  sync.Once
+	testMigratorPath  string
+	testMigratorBuild error
+)
+
+// testMigratorBinary compiles ./cmd/migrate once per test process. Every
+// IsolatedDB call replays the full migration history into its own database,
+// but the toolchain build is a fixed cost: packages with several isolated-DB
+// tests each paid it per test, and under fleet load those builds plus replays
+// pushed calls past the two-minute migration deadline, which SIGKILLs the
+// migrator ("signal: killed"). Building once keeps the whole budget for the
+// replay. The binary lives for the process lifetime; every test run and lane
+// container is disposable, so it needs no cleanup of its own.
+func testMigratorBinary(t *testing.T, root string) string {
+	t.Helper()
+	testMigratorOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "multica-migrate-build")
+		if err != nil {
+			testMigratorBuild = err
+			return
+		}
+		binary := filepath.Join(dir, "migrate.exe")
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		build := exec.CommandContext(ctx, "go", "build", "-o", binary, "./cmd/migrate")
+		build.Dir = root
+		if output, err := build.CombinedOutput(); err != nil {
+			testMigratorBuild = fmt.Errorf("%v\n%s", err, output)
+			return
+		}
+		testMigratorPath = binary
+	})
+	if testMigratorBuild != nil {
+		t.Fatalf("build test database migrator: %v", testMigratorBuild)
+	}
+	return testMigratorPath
+}
 
 // IsolatedDB creates an empty database on the explicitly supplied test server
 // and applies the normal migration command, including its hooks and conditions.
@@ -71,16 +112,11 @@ func IsolatedDB(t *testing.T, dsn string) *pgxpool.Pool {
 	}
 	// Only the child receives the new DSN. Changing the process environment
 	// would redirect other tests that are still using the shared database.
+	binary := testMigratorBinary(t, root)
 	migrateCtx, migrateCancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer migrateCancel()
 	// Execute the migrator directly so cancellation terminates it, rather
 	// than just the parent go-run process while the migrator keeps running.
-	binary := filepath.Join(t.TempDir(), "migrate.exe")
-	build := exec.CommandContext(migrateCtx, "go", "build", "-o", binary, "./cmd/migrate")
-	build.Dir = root
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build test database migrator: %v\n%s", err, output)
-	}
 	cmd := exec.CommandContext(migrateCtx, binary, "up")
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+targetDSN)

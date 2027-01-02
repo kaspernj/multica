@@ -1426,9 +1426,10 @@ SET status = 'cancelled', completed_at = now(), prepare_lease_expires_at = NULL,
     context = COALESCE(context, '{}'::jsonb) || jsonb_build_object(
         'stale_queued_cancel', jsonb_build_object(
             'reason', 'superseded_by_newer_run',
-            'superseded_by_task_id', $1::uuid::text))
-WHERE older.issue_id = $2
-  AND older.agent_id = $3
+            'superseded_by_task_id', $1::uuid::text,
+            'superseding_transition', CASE WHEN $2::boolean THEN 'started' ELSE 'completed' END))
+WHERE older.issue_id = $3
+  AND older.agent_id = $4
   AND older.id <> $1
   AND (
       older.status = 'queued'
@@ -1441,15 +1442,37 @@ WHERE older.issue_id = $2
       SELECT newer.context->>'head_sha' FROM agent_task_queue newer
       WHERE newer.id = $1
   ), '')
+  AND (NOT $2::boolean OR (
+      older.trigger_comment_id IS NOT NULL
+      AND older.trigger_evidence_kind = 'comment'
+      AND NOT older.force_fresh_session
+      AND older.rerun_of_task_id IS NULL AND older.retry_of_task_id IS NULL
+      AND older.parent_task_id IS NULL AND older.delegated_from_task_id IS NULL
+      AND older.rule_version_id IS NULL AND older.autopilot_run_id IS NULL
+      AND older.chat_session_id IS NULL AND older.escalation_for_task_id IS NULL
+      AND COALESCE(older.context, '{}'::jsonb) <@ jsonb_build_object(
+          'head_sha', older.context->'head_sha', 'issue_queue_wait', true)
+      AND EXISTS (
+          SELECT 1 FROM agent_task_queue newer
+          WHERE newer.id = $1
+            AND newer.runtime_id = older.runtime_id
+            AND newer.originator_user_id IS NOT DISTINCT FROM older.originator_user_id
+            AND newer.accountable_user_id IS NOT DISTINCT FROM older.accountable_user_id
+            AND newer.workflow_step IS NOT DISTINCT FROM older.workflow_step
+            AND newer.squad_id IS NOT DISTINCT FROM older.squad_id
+            AND newer.is_leader_task = older.is_leader_task
+      )
+  ))
   AND older.started_at IS NULL
-  AND older.created_at < $4
-  AND (older.trigger_comment_id IS NULL OR older.trigger_comment_id = ANY($5::uuid[]))
-  AND older.coalesced_comment_ids <@ $5::uuid[]
+  AND older.created_at < $5
+  AND (older.trigger_comment_id IS NULL OR older.trigger_comment_id = ANY($6::uuid[]))
+  AND older.coalesced_comment_ids <@ $6::uuid[]
 RETURNING older.id, older.agent_id, older.issue_id, older.status, older.priority, older.dispatched_at, older.started_at, older.completed_at, older.result, older.error, older.created_at, older.context, older.runtime_id, older.session_id, older.work_dir, older.trigger_comment_id, older.chat_session_id, older.autopilot_run_id, older.attempt, older.max_attempts, older.parent_task_id, older.failure_reason, older.trigger_summary, older.force_fresh_session, older.is_leader_task, older.wait_reason, older.initiator_user_id, older.handoff_note, older.prepare_lease_expires_at, older.squad_id, older.runtime_mcp_overlay, older.escalation_for_task_id, older.fire_at, older.originator_user_id, older.runtime_connected_apps, older.coalesced_comment_ids, older.delivered_comment_ids, older.chat_input_task_id, older.chat_finalize_deferred_at, older.originator_source, older.delegated_from_task_id, older.retry_of_task_id, older.rerun_of_task_id, older.rule_version_id, older.trigger_evidence_kind, older.trigger_evidence_ref_id, older.accountable_user_id, older.session_rollout_missing, older.retired_session_id, older.quick_actions_disabled, older.regenerate_quick_actions_for, older.branch_name, older.durable_work_dir, older.channel_context_revision, older.comment_thread_id, older.cancelled_by_type, older.cancelled_by_id, older.cancelled_by_name, older.issue_snapshot, older.workflow_step
 `
 
 type CancelQueuedTasksSupersededByRunParams struct {
 	NewerTaskID         pgtype.UUID        `json:"newer_task_id"`
+	AtStart             bool               `json:"at_start"`
 	IssueID             pgtype.UUID        `json:"issue_id"`
 	AgentID             pgtype.UUID        `json:"agent_id"`
 	NewerTaskCreatedAt  pgtype.Timestamptz `json:"newer_task_created_at"`
@@ -1493,11 +1516,13 @@ type CancelQueuedTasksSupersededByRunParams struct {
 // one stays queued, claimable and dispatching, which is why it was armed.
 //
 // Scoped to one (issue, agent) pair on purpose: another agent's queued task on
-// the same card is that agent's live work. Callers run this on COMPLETION only
-// — a failed run keeps its agent's queue for the retry path.
+// the same card is that agent's live work. Start is narrower than completion:
+// require positive receipt evidence for an ordinary comment leg. Leave bare
+// assignments and any independent run instructions for the normal queue path.
 func (q *Queries) CancelQueuedTasksSupersededByRun(ctx context.Context, arg CancelQueuedTasksSupersededByRunParams) ([]AgentTaskQueue, error) {
 	rows, err := q.db.Query(ctx, cancelQueuedTasksSupersededByRun,
 		arg.NewerTaskID,
+		arg.AtStart,
 		arg.IssueID,
 		arg.AgentID,
 		arg.NewerTaskCreatedAt,
@@ -1826,6 +1851,7 @@ const claimAgentTask = `-- name: ClaimAgentTask :one
 UPDATE agent_task_queue
 SET status = 'dispatched',
     dispatched_at = now(),
+    delivered_comment_ids = '{}',
     prepare_lease_expires_at = now() + make_interval(secs => $1::double precision)
 WHERE id = (
     SELECT atq.id FROM agent_task_queue atq
@@ -7366,6 +7392,100 @@ func (q *Queries) LockAgentTaskStartClaim(ctx context.Context, arg LockAgentTask
 	return i, err
 }
 
+const lockIssueCancellationQueue = `-- name: LockIssueCancellationQueue :exec
+WITH live_issue AS MATERIALIZED (
+    SELECT i.id FROM issue i WHERE i.id = $2
+    FOR SHARE
+)
+SELECT pg_advisory_xact_lock(hashtextextended(
+    'issue-task-queue:' || live_issue.id || ':' || $1::uuid, 0
+))
+FROM live_issue
+`
+
+type LockIssueCancellationQueueParams struct {
+	AgentID pgtype.UUID `json:"agent_id"`
+	IssueID pgtype.UUID `json:"issue_id"`
+}
+
+// Match the lock order of gate_issue_task_queue (issue, then issue/agent slot).
+// Explicit Stops on the same pair cannot both rely on the other leg surviving.
+func (q *Queries) LockIssueCancellationQueue(ctx context.Context, arg LockIssueCancellationQueueParams) error {
+	_, err := q.db.Exec(ctx, lockIssueCancellationQueue, arg.AgentID, arg.IssueID)
+	return err
+}
+
+const lockQueuedIssueRunSurvivor = `-- name: LockQueuedIssueRunSurvivor :one
+SELECT id
+FROM agent_task_queue
+WHERE issue_id = $1 AND agent_id = $2 AND id <> $3
+  AND chat_session_id IS NULL
+  AND status = 'queued'
+  AND dispatched_at IS NULL AND started_at IS NULL
+ORDER BY created_at, id
+LIMIT 1
+FOR UPDATE SKIP LOCKED
+`
+
+type LockQueuedIssueRunSurvivorParams struct {
+	IssueID     pgtype.UUID `json:"issue_id"`
+	AgentID     pgtype.UUID `json:"agent_id"`
+	CancelledID pgtype.UUID `json:"cancelled_id"`
+}
+
+// Hold the survivor until cancellation commits. A skipped row may be in the
+// middle of a claim or another cancellation and cannot prove survivorship.
+func (q *Queries) LockQueuedIssueRunSurvivor(ctx context.Context, arg LockQueuedIssueRunSurvivorParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, lockQueuedIssueRunSurvivor, arg.IssueID, arg.AgentID, arg.CancelledID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const lockUnclaimedIssueLeg = `-- name: LockUnclaimedIssueLeg :one
+SELECT id, issue_id, agent_id, status, originator_user_id, accountable_user_id,
+       runtime_mcp_overlay, runtime_connected_apps,
+       (context->>'wakeup_id' IS NOT NULL)::boolean AS wakeup_leg,
+       COALESCE(context->>'issue_queue_wait' = 'true', false)::boolean AS queue_wait
+FROM agent_task_queue
+WHERE id = $1 AND issue_id IS NOT NULL AND chat_session_id IS NULL
+  AND autopilot_run_id IS NULL
+  AND status IN ('queued', 'deferred')
+  AND dispatched_at IS NULL AND started_at IS NULL
+FOR UPDATE
+`
+
+type LockUnclaimedIssueLegRow struct {
+	ID                   pgtype.UUID `json:"id"`
+	IssueID              pgtype.UUID `json:"issue_id"`
+	AgentID              pgtype.UUID `json:"agent_id"`
+	Status               string      `json:"status"`
+	OriginatorUserID     pgtype.UUID `json:"originator_user_id"`
+	AccountableUserID    pgtype.UUID `json:"accountable_user_id"`
+	RuntimeMcpOverlay    []byte      `json:"runtime_mcp_overlay"`
+	RuntimeConnectedApps []byte      `json:"runtime_connected_apps"`
+	WakeupLeg            bool        `json:"wakeup_leg"`
+	QueueWait            bool        `json:"queue_wait"`
+}
+
+func (q *Queries) LockUnclaimedIssueLeg(ctx context.Context, id pgtype.UUID) (LockUnclaimedIssueLegRow, error) {
+	row := q.db.QueryRow(ctx, lockUnclaimedIssueLeg, id)
+	var i LockUnclaimedIssueLegRow
+	err := row.Scan(
+		&i.ID,
+		&i.IssueID,
+		&i.AgentID,
+		&i.Status,
+		&i.OriginatorUserID,
+		&i.AccountableUserID,
+		&i.RuntimeMcpOverlay,
+		&i.RuntimeConnectedApps,
+		&i.WakeupLeg,
+		&i.QueueWait,
+	)
+	return i, err
+}
+
 const markAgentTaskWaitingLocalDirectory = `-- name: MarkAgentTaskWaitingLocalDirectory :one
 UPDATE agent_task_queue
 SET status = 'waiting_local_directory',
@@ -8219,6 +8339,139 @@ func (q *Queries) PromoteDueDeferredTasksForRuntimes(ctx context.Context, arg Pr
 	return items, nil
 }
 
+const rearmCancelledIssueLeg = `-- name: RearmCancelledIssueLeg :one
+INSERT INTO agent_task_queue (
+    id, agent_id, runtime_id, issue_id, status, priority, context,
+    trigger_comment_id, coalesced_comment_ids, trigger_summary, handoff_note,
+    is_leader_task, squad_id, force_fresh_session, originator_user_id,
+    accountable_user_id, originator_source, runtime_mcp_overlay,
+    runtime_connected_apps, rule_version_id, delegated_from_task_id,
+    trigger_evidence_kind, trigger_evidence_ref_id, workflow_step,
+    max_attempts, attempt, parent_task_id, retry_of_task_id, rerun_of_task_id
+)
+SELECT
+    $1, p.agent_id, a.runtime_id, p.issue_id, 'queued', p.priority,
+    CASE WHEN jsonb_typeof(p.context) = 'object' THEN p.context - 'issue_queue_wait' ELSE '{}'::jsonb END
+        || jsonb_build_object('rearmed_from_task_id', p.id),
+    p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary, p.handoff_note,
+    p.is_leader_task, p.squad_id, p.force_fresh_session, p.originator_user_id,
+    p.accountable_user_id, p.originator_source, $2,
+    $3, p.rule_version_id, p.delegated_from_task_id,
+    p.trigger_evidence_kind, p.trigger_evidence_ref_id, p.workflow_step,
+    p.max_attempts, p.attempt, p.parent_task_id, p.retry_of_task_id, p.rerun_of_task_id
+FROM agent_task_queue p
+JOIN agent a ON a.id = p.agent_id
+JOIN issue i ON i.id = p.issue_id
+LEFT JOIN issue_status s ON s.workspace_id = i.workspace_id AND s.key = i.status
+WHERE p.id = $4 AND p.status = 'cancelled'
+  AND i.status NOT IN ('done', 'cancelled')
+  AND COALESCE(s.category, '') NOT IN ('done', 'closed')
+  AND a.archived_at IS NULL AND a.runtime_id IS NOT NULL
+  -- A Stop withdraws queued comment input. Wakeup-origin legs have their
+  -- own explicit re-arm path even when anchored to a comment thread.
+  AND (p.context->>'wakeup_id' IS NOT NULL OR (
+      p.trigger_comment_id IS NULL AND cardinality(p.coalesced_comment_ids) = 0
+  ))
+  AND p.trigger_evidence_kind IS DISTINCT FROM 'delegated_failure'
+  AND NOT EXISTS (
+      SELECT 1 FROM unnest(p.delivered_comment_ids) AS delivered(id)
+      WHERE delivered.id = p.trigger_comment_id OR delivered.id = ANY(p.coalesced_comment_ids)
+  )
+  AND (p.context->>'wakeup_id' IS NULL OR EXISTS (
+      SELECT 1 FROM issue_wakeup w
+      WHERE w.id::text = p.context->>'wakeup_id' AND w.issue_id = p.issue_id
+        AND w.revision::text = p.context->>'wakeup_revision'
+        AND w.disabled_at IS NULL
+        AND CASE WHEN w.system_rule IS NOT NULL THEN w.enabled
+            ELSE w.agent_id = p.agent_id AND w.created_by = p.originator_user_id END
+  ))
+  AND lock_task_owner_rows(p.agent_id, p.issue_id, a.runtime_id)
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step
+`
+
+type RearmCancelledIssueLegParams struct {
+	NewID                pgtype.UUID `json:"new_id"`
+	RuntimeMcpOverlay    []byte      `json:"runtime_mcp_overlay"`
+	RuntimeConnectedApps []byte      `json:"runtime_connected_apps"`
+	CancelledID          pgtype.UUID `json:"cancelled_id"`
+}
+
+// Continue the original input and attribution without charging a retry or
+// writing a manual rerun. The queue INSERT captures its native task.queued
+// event in the same transaction as the original task.cancelled event.
+func (q *Queries) RearmCancelledIssueLeg(ctx context.Context, arg RearmCancelledIssueLegParams) (AgentTaskQueue, error) {
+	row := q.db.QueryRow(ctx, rearmCancelledIssueLeg,
+		arg.NewID,
+		arg.RuntimeMcpOverlay,
+		arg.RuntimeConnectedApps,
+		arg.CancelledID,
+	)
+	var i AgentTaskQueue
+	err := row.Scan(
+		&i.ID,
+		&i.AgentID,
+		&i.IssueID,
+		&i.Status,
+		&i.Priority,
+		&i.DispatchedAt,
+		&i.StartedAt,
+		&i.CompletedAt,
+		&i.Result,
+		&i.Error,
+		&i.CreatedAt,
+		&i.Context,
+		&i.RuntimeID,
+		&i.SessionID,
+		&i.WorkDir,
+		&i.TriggerCommentID,
+		&i.ChatSessionID,
+		&i.AutopilotRunID,
+		&i.Attempt,
+		&i.MaxAttempts,
+		&i.ParentTaskID,
+		&i.FailureReason,
+		&i.TriggerSummary,
+		&i.ForceFreshSession,
+		&i.IsLeaderTask,
+		&i.WaitReason,
+		&i.InitiatorUserID,
+		&i.HandoffNote,
+		&i.PrepareLeaseExpiresAt,
+		&i.SquadID,
+		&i.RuntimeMcpOverlay,
+		&i.EscalationForTaskID,
+		&i.FireAt,
+		&i.OriginatorUserID,
+		&i.RuntimeConnectedApps,
+		&i.CoalescedCommentIds,
+		&i.DeliveredCommentIds,
+		&i.ChatInputTaskID,
+		&i.ChatFinalizeDeferredAt,
+		&i.OriginatorSource,
+		&i.DelegatedFromTaskID,
+		&i.RetryOfTaskID,
+		&i.RerunOfTaskID,
+		&i.RuleVersionID,
+		&i.TriggerEvidenceKind,
+		&i.TriggerEvidenceRefID,
+		&i.AccountableUserID,
+		&i.SessionRolloutMissing,
+		&i.RetiredSessionID,
+		&i.QuickActionsDisabled,
+		&i.RegenerateQuickActionsFor,
+		&i.BranchName,
+		&i.DurableWorkDir,
+		&i.ChannelContextRevision,
+		&i.CommentThreadID,
+		&i.CancelledByType,
+		&i.CancelledByID,
+		&i.CancelledByName,
+		&i.IssueSnapshot,
+		&i.WorkflowStep,
+	)
+	return i, err
+}
+
 const reassignPendingAgentTasksToRuntime = `-- name: ReassignPendingAgentTasksToRuntime :one
 WITH fence AS MATERIALIZED (
     SELECT lock_task_owner_rows($1, NULL, $2) AS ok
@@ -8341,6 +8594,7 @@ func (q *Queries) RebindAgentBuilderRuntime(ctx context.Context, arg RebindAgent
 const reclaimStaleDispatchedTaskForRuntime = `-- name: ReclaimStaleDispatchedTaskForRuntime :one
 UPDATE agent_task_queue
 SET dispatched_at = now(),
+    delivered_comment_ids = '{}',
     prepare_lease_expires_at = now() + make_interval(secs => $2::double precision)
 WHERE id = (
     SELECT atq.id FROM agent_task_queue atq
@@ -8503,6 +8757,7 @@ WITH candidates AS MATERIALIZED (
 )
 UPDATE agent_task_queue
 SET dispatched_at = now(),
+    delivered_comment_ids = '{}',
     prepare_lease_expires_at = now() + make_interval(secs => $1::double precision)
 WHERE id IN (SELECT id FROM candidates)
 RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/multica-ai/multica/server/internal/testutil"
 )
 
@@ -204,11 +205,16 @@ func TestListAgentTasksPageBoundaries(t *testing.T) {
 			agentID := dbfx.Agent(t, "history boundary agent", runtimeID)
 			now := time.Now().UTC().Truncate(time.Microsecond)
 			// Deliberately reverse UUID and time order: created_at must be the
-			// primary sort key, not UUID order or insertion order.
+			// primary sort key, not UUID order or insertion order. The id prefix
+			// is random per subtest: the lane's packages share one database, and
+			// the fixture cleanup ignores a failed DELETE, so a fixed id left
+			// behind by one subtest would collide with the next one's insert.
+			prefix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 			expected := make([]string, count)
 			for i := 0; i < count; i++ {
+				hex := prefix + fmt.Sprintf("%020d", i+1)
 				expected[i] = dbfx.Task(t, agentID, testutil.Cols{
-					"id":         fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1),
+					"id":         hex[:8] + "-" + hex[8:12] + "-" + hex[12:16] + "-" + hex[16:20] + "-" + hex[20:],
 					"runtime_id": runtimeID, "status": "completed",
 					"created_at": now.Add(-time.Duration(i) * time.Microsecond),
 				})

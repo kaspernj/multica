@@ -53,6 +53,20 @@ var (
 // member-facing recovery guidance describe the actual failure.
 const concurrentRequestLimitWitness = "concurrent request limit"
 
+// fleetAdmissionNoCapacityWitness is the unambiguous refusal text the local
+// Fleet admission layer emits when it cannot bind a new session for a task
+// because its session-binding store is at capacity (STOE-1760). It is produced
+// only by the Fleet door's ADMISSION_NO_CAPACITY_MESSAGE
+// ("local Fleet admission has no capacity available for a new session binding;
+// retry later"), which always leads with this phrase and appends any surface
+// detail in parentheses AFTER it, so a substring match is stable regardless of
+// the detail. The producer deliberately keeps "limit" and token counts out of
+// the refusal, so this phrase cannot be manufactured by a real context
+// overflow. It is distinct from the Fleet admission DEADLINE witness
+// ("...deadline exceeded while waiting for a free slot..."), which carries no
+// "no capacity available" text and keeps classifying as provider_network.
+const fleetAdmissionNoCapacityWitness = "no capacity available for a new session binding"
+
 var httpForbiddenCodeRe = regexp.MustCompile(`(^|[^0-9a-z])403([^0-9a-z]|$)`)
 
 // isUsageLimit403 is shared by Classify and NormalizeDaemonReason so new and
@@ -201,6 +215,21 @@ func Classify(rawError string) Reason {
 			"quota",
 		):
 		return ReasonAgentProviderQuotaLimit
+
+	// 4b. Local Fleet admission no-capacity refusal (STOE-1760). The Fleet
+	//    door refuses a new session binding when its session-binding store is
+	//    at capacity, before the agent process launches and before any provider
+	//    is contacted. Its witness is unambiguous and must be recognised BEFORE
+	//    the broad capacity rule below: that rule matches the bare "no capacity
+	//    available" phrase and would otherwise fold this local, transient
+	//    scheduling fault into agent_error.provider_capacity_or_rate_limit — a
+	//    bucket that also carries genuine provider 429 / 529 rate limits and is
+	//    deliberately NOT on the retry allowlist. The dedicated reason is the
+	//    only capacity-shaped reason that is, so this refusal retries (bounded
+	//    by the task's existing max_attempts) without retrying real provider
+	//    rate limiting.
+	case strings.Contains(lower, fleetAdmissionNoCapacityWitness):
+		return ReasonFleetAdmissionNoCapacity
 
 	// 5. Capacity / rate limit. 429 / 529 / overloaded / rate limit, and
 	//    Kiro's throttling message, which carries none of those words and
@@ -654,6 +683,19 @@ var legacyConcurrentRequestLimitReasons = map[string]bool{
 	"agent_error":                           true,
 }
 
+// fleetAdmissionNoCapacityReasons are the buckets a daemon lands the local
+// Fleet admission no-capacity refusal in. The current daemon's classifier
+// reports agent_error.provider_capacity_or_rate_limit for it — rule 5 matches
+// the bare "no capacity available" phrase — and an older daemon or an unlabelled
+// report can land the same text in the catchalls. The raw witness keeps the
+// upgrade narrow: a genuine provider 429 / 529 carries none of it and keeps
+// provider_capacity_or_rate_limit, which stays off the retry allowlist.
+var fleetAdmissionNoCapacityReasons = map[string]bool{
+	string(ReasonAgentProviderCapacityOrRateLimit): true,
+	string(ReasonAgentUnknown):                     true,
+	"agent_error":                                  true,
+}
+
 // legacyUsageLimit403Reasons are the stale buckets an older daemon lands a
 // 403 usage-limit rejection in: the bare 403 auth rule, the token-window rule
 // when an access-token prefix is present, or the catchalls.
@@ -684,6 +726,17 @@ func NormalizeDaemonReason(reason, rawError string) Reason {
 	if legacyConcurrentRequestLimitReasons[reason] &&
 		strings.Contains(strings.ToLower(rawError), concurrentRequestLimitWitness) {
 		return ReasonAgentProviderCapacityOrRateLimit
+	}
+	// STOE-1760: the same mixed-version gap for the local Fleet admission
+	// no-capacity refusal. A daemon whose classifier predates the dedicated
+	// reason reports agent_error.provider_capacity_or_rate_limit for it (rule 5
+	// matches the bare "no capacity available" phrase), and that bucket is not
+	// on the retry allowlist — so the refusal stays terminal on every host until
+	// the daemon fleet updates. The witness is the discriminator: a genuine
+	// provider 429 / 529 carries none of it and keeps the capacity reason.
+	if fleetAdmissionNoCapacityReasons[reason] &&
+		strings.Contains(strings.ToLower(rawError), fleetAdmissionNoCapacityWitness) {
+		return ReasonFleetAdmissionNoCapacity
 	}
 	if legacyUsageLimit403Reasons[reason] && isUsageLimit403(strings.ToLower(rawError)) {
 		return ReasonAgentProviderQuotaLimit

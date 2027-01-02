@@ -2946,6 +2946,8 @@ type CancelTaskResult struct {
 
 var ErrTaskNoLongerQueued = errors.New("task is no longer queued")
 
+var ErrLastQueuedWakeLeg = errors.New("cannot cancel the last unclaimed wake run for this issue and agent; pass rearm_last_wake_leg=true to replace it or allow_last_wake_leg=true to withdraw it")
+
 // TaskCancellationActor is the point-in-time identity written onto a task when
 // an authenticated member or agent explicitly stops it. Automatic paths leave
 // this empty and the SQL transition records the system actor instead.
@@ -2982,6 +2984,11 @@ type CancelTaskOptions struct {
 	// delegated-failure recovery signal planned into the task; automatic
 	// cancellations must leave that signal replayable.
 	UserInitiated bool
+	// ProtectQueuedWakeLeg applies the issue wakeup guard on explicit Stop
+	// requests. Workflow reassignment can still withdraw the prior owner's run.
+	ProtectQueuedWakeLeg bool
+	// WithdrawIssueLeg opts out of re-arming for an intentional last-leg Stop.
+	WithdrawIssueLeg bool
 }
 
 // CancelTask cancels a single task by ID for an automatic server path. It does
@@ -3001,7 +3008,7 @@ func (s *TaskService) CancelTask(ctx context.Context, taskID pgtype.UUID) (*db.A
 	return &result.Task, nil
 }
 
-// CancelTaskByUser is the explicit issue-task cancellation path. Unlike an
+// CancelTaskByUser is the terminal withdrawal path for an explicit handoff. Unlike an
 // automatic server cancellation, it terminally acknowledges any delegated-
 // failure recovery signal carried by the task so the sweeper respects the
 // user's decision instead of recreating the task.
@@ -3010,6 +3017,7 @@ func (s *TaskService) CancelTaskByUser(ctx context.Context, taskID pgtype.UUID, 
 		ClientSupportsDraftRestore: true,
 		CancelledBy:                actor,
 		UserInitiated:              true,
+		WithdrawIssueLeg:           true,
 	})
 	if err != nil {
 		return nil, err
@@ -3060,6 +3068,7 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 		task                 db.AgentTaskQueue
 		cancelledChatMessage *CancelledChatMessageResult
 		queuedChat           []db.AgentTaskQueue
+		replacement          db.AgentTaskQueue
 		err                  error
 	)
 	if opts.QueuedOnly {
@@ -3099,6 +3108,16 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 				cancelled db.AgentTaskQueue
 				err       error
 			)
+			var rearm *db.LockUnclaimedIssueLegRow
+			if opts.UserInitiated && !opts.WithdrawIssueLeg {
+				rearm, err = prepareIssueCancellation(ctx, qtx, taskID, opts.ProtectQueuedWakeLeg)
+				if err != nil {
+					return err
+				}
+				if rearm != nil && s.TxStarter == nil {
+					return errors.New("re-arming a cancelled issue run requires a transaction")
+				}
+			}
 			if opts.UserInitiated {
 				cancelled, err = qtx.CancelAgentTaskByUser(ctx, db.CancelAgentTaskByUserParams{
 					ID:              taskID,
@@ -3117,6 +3136,12 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 			}
 			if err != nil {
 				return err
+			}
+			if rearm != nil {
+				replacement, err = rearmCancelledIssueLeg(ctx, qtx, rearm)
+				if err != nil {
+					return err
+				}
 			}
 			task = cancelled
 			if err := qtx.MarkPiTaskProcessCleanupPending(ctx, task.ID); err != nil {
@@ -3160,6 +3185,10 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 
 	// Broadcast cancellation as a task:failed event so frontends clear the live card
 	s.broadcastTaskEvent(ctx, protocol.EventTaskCancelled, task)
+	if replacement.ID.Valid && replacement.Status == "queued" {
+		s.broadcastTaskEvent(ctx, protocol.EventTaskQueued, replacement)
+		s.NotifyTaskEnqueued(ctx, replacement)
+	}
 	s.NotifyTaskFinished(task)
 
 	return &CancelTaskResult{
@@ -4653,6 +4682,7 @@ func (s *TaskService) StartTaskForClaim(ctx context.Context, claim db.LockAgentT
 		return nil, fmt.Errorf("lock task start claim: %w", err)
 	}
 	var change *qoderIssueChange
+	var superseded []db.AgentTaskQueue
 	replay := task.Status == "running"
 	if !replay {
 		var offered TaskStartCapabilities
@@ -4668,10 +4698,15 @@ func (s *TaskService) StartTaskForClaim(ctx context.Context, claim db.LockAgentT
 		if err != nil {
 			return nil, fmt.Errorf("start claimed task: %w", err)
 		}
-	}
-	if !replay {
 		change, err = syncQoderIssue(ctx, qtx, task, false)
 		if err != nil {
+			return nil, err
+		}
+		superseded, err = cancelSupersededQueuedTasks(ctx, qtx, task, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := SettleTerminalTaskState(ctx, qtx, superseded...); err != nil {
 			return nil, err
 		}
 	}
@@ -4681,6 +4716,9 @@ func (s *TaskService) StartTaskForClaim(ctx context.Context, claim db.LockAgentT
 	s.publishQoderIssueChange(ctx, change)
 	if !replay {
 		s.taskStarted(ctx, task)
+		if len(superseded) > 0 {
+			s.BroadcastCancelledTasks(ctx, s.ResolveTaskWorkspaceID(ctx, task), superseded)
+		}
 	}
 	return &task, nil
 }
@@ -4879,7 +4917,7 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 		// same card whenever it already received everything they were going to
 		// deliver. Dropping them here — in the completion transaction, not on a
 		// timer — is what keeps a dead row from holding the next claim slot.
-		superseded, err = s.CancelSupersededQueuedTasks(ctx, qtx, t)
+		superseded, err = cancelSupersededQueuedTasks(ctx, qtx, t, false)
 		if err != nil {
 			return err
 		}
@@ -5748,13 +5786,22 @@ func (s *TaskService) FailTaskWithTransition(ctx context.Context, taskID pgtype.
 // never started, so there is nothing to be idempotent about, and every bundle
 // that did download is already cached on disk — a retry resumes from there
 // instead of re-fetching the whole set (MUL-5370).
+// fleet_admission_no_capacity joins that group for STOE-1760: the local Fleet
+// admission layer refused a session binding because its store is at capacity,
+// before the agent process launched. The capacity frees up on its own, so a
+// bounded retry converges. It is deliberately its own reason and NOT an entry
+// for agent_error.provider_capacity_or_rate_limit — that bucket also carries
+// genuine provider 429 / 529 rate limits, which must not be retried. This is
+// the only capacity-shaped reason on the allowlist, and it keeps the task's
+// generic max_attempts ceiling (retryAttemptCeiling does not widen it).
 var retryableReasons = map[string]bool{
-	string(taskfailure.ReasonRuntimeOffline):         true,
-	string(taskfailure.ReasonRuntimeRecovery):        true,
-	string(taskfailure.ReasonTimeout):                true,
-	"codex_semantic_inactivity":                      true,
-	string(taskfailure.ReasonAgentProviderNetwork):   true,
-	string(taskfailure.ReasonSkillBundleUnavailable): true,
+	string(taskfailure.ReasonRuntimeOffline):           true,
+	string(taskfailure.ReasonRuntimeRecovery):          true,
+	string(taskfailure.ReasonTimeout):                  true,
+	"codex_semantic_inactivity":                        true,
+	string(taskfailure.ReasonAgentProviderNetwork):     true,
+	string(taskfailure.ReasonSkillBundleUnavailable):   true,
+	string(taskfailure.ReasonFleetAdmissionNoCapacity): true,
 }
 
 // runtime_offline retries start deferred, not queued: their positive fire_at

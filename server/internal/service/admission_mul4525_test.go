@@ -131,7 +131,7 @@ func TestAutopilotDispatchAdmitsClickerNotCreator(t *testing.T) {
 	// ORDERED the run — the clicking member, or the originator an agent acts for;
 	// the handler resolves and authorizes it (requireAutopilotTriggerInvoker) before
 	// this gate ever sees it.
-	if reason, _, skip := svc.shouldSkipDispatch(ctx, ap, util.MustParseUUID(ownerID), pgtype.UUID{}); skip {
+	if reason, _, skip := svc.shouldSkipDispatch(ctx, ap, util.MustParseUUID(ownerID), pgtype.UUID{}, false); skip {
 		t.Fatalf("manual dispatch by the agent owner should be admitted, got skip: %q", reason)
 	}
 
@@ -144,7 +144,7 @@ func TestAutopilotDispatchAdmitsClickerNotCreator(t *testing.T) {
 	// trigger row), every agent-initiated trigger reported a broken trigger owner
 	// for a trigger that never existed — which is what made the regression cost a
 	// day to diagnose. Assert the phrasing, not just the skip.
-	reason, code, skip := svc.shouldSkipDispatch(ctx, ap, pgtype.UUID{}, pgtype.UUID{})
+	reason, code, skip := svc.shouldSkipDispatch(ctx, ap, pgtype.UUID{}, pgtype.UUID{}, false)
 	if !skip {
 		t.Fatalf("dispatch with no resolvable principal should be blocked")
 	}

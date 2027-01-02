@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -589,24 +590,53 @@ func TestPiExecuteTurnErrorActivityAndRetryRecoveryCancelTimer(t *testing.T) {
 	}
 }
 
+func TestPiTurnErrorGraceWaitsForInFlightTool(t *testing.T) {
+	for _, recoverTurn := range []bool{true, false} {
+		t.Run(fmt.Sprintf("recovery=%t", recoverTurn), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const grace = time.Minute
+				expired := false
+				guard := newPiTurnErrorGuard(grace, func() { expired = true })
+				guard.observeEvent("tool_execution_start")
+				guard.record("temporary provider error")
+				<-time.After(2 * grace)
+				synctest.Wait()
+				if expired {
+					t.Fatal("grace expired while a tool was running")
+				}
+				guard.observeEvent("tool_execution_end")
+				if recoverTurn {
+					guard.observeEvent("turn_start")
+				}
+				<-time.After(2 * grace)
+				synctest.Wait()
+				last, timedOut := guard.finish()
+				if expired != !recoverTurn || timedOut != expired || (last == "") != recoverTurn {
+					t.Fatalf("after tool completion: expired=%t timedOut=%t last=%q", expired, timedOut, last)
+				}
+			})
+		})
+	}
+}
+
 func TestPiExecuteTurnErrorGraceWaitsForInFlightTool(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell-script fixture is POSIX-only")
 	}
 
-	const grace = 60 * time.Millisecond
+	// Exercise the real protocol with production timing. The virtual-clock
+	// test above crosses the deadline without racing the subprocess reader.
 	script := "#!/bin/sh\n" +
 		"cat > /dev/null\n" +
 		`printf '%s\n' '{"type":"turn_start"}'` + "\n" +
 		`printf '%s\n' '{"type":"tool_execution_start","toolCallId":"call-1","toolName":"bash","args":{}}'` + "\n" +
 		`printf '%s\n' '{"type":"turn_end","message":{"role":"assistant","model":"test","stopReason":"error","errorMessage":"temporary provider error"}}'` + "\n" +
-		"sleep 0.15\n" +
 		`printf '%s\n' '{"type":"tool_execution_end","toolCallId":"call-1","toolName":"bash","result":"ok"}'` + "\n" +
 		`printf '%s\n' '{"type":"turn_start"}'` + "\n" +
 		`printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"done"}}'` + "\n" +
 		`printf '%s\n' '{"type":"turn_end","message":{"role":"assistant","model":"test"}}'` + "\n"
-	backend := newPiTestBackend(t, script, grace)
+	backend := newPiTestBackend(t, script, defaultPiTurnErrorGrace)
 
 	session, err := backend.Execute(context.Background(), "prompt-ignored", ExecOptions{
 		Timeout:         15 * time.Second,
