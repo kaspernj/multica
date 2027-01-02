@@ -1072,6 +1072,8 @@
     "cancelled_by_actor": "Отменено пользователем {{name}}",
     "reasons": {
       "queued_expired": "Истёк срок ожидания в очереди",
+      "issue_closed": "Отменено при закрытии задачи",
+      "superseded_by_newer_run": "Заменено более новым запуском",
       "runtime_offline": "Демон не в сети",
       "runtime_reconnect_timeout": "Демон не переподключился вовремя",
       "runtime_recovery": "Демон перезапущен",

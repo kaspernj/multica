@@ -23,11 +23,7 @@
 //     attributable to the platform/scheduler/runtime layer rather than
 //     anything the agent process did:
 //
-//     queued_expired, issue_closed, superseded_by_newer_run, runtime_offline,
-//     runtime_reconnect_timeout, runtime_recovery, timeout, iteration_limit,
-//     agent_blocked, api_invalid_request, skill_bundle_unavailable,
-//     runtime_cli_timeout, environment_prepare_failed,
-//     invalid_task_identity, runtime_access_denied
+//     See [AllReasons] for the complete canonical set.
 //
 //   - 14 agent-side values (with `agent_error.` prefix) produced by
 //     Classify(rawError) when the agent process surfaced an error string.
@@ -141,6 +137,29 @@ const (
 	// taskRunFailureReason in daemon/daemon.go.
 	ReasonSkillBundleUnavailable Reason = "skill_bundle_unavailable"
 
+	// ReasonFleetAdmissionNoCapacity: the local Fleet admission layer refused
+	// to bind a new session for the task because its session-binding store has
+	// no capacity right now. The refusal happens before launch — the agent
+	// process is never started and no provider is contacted — so nothing the
+	// agent did caused it. Platform-side for the same reason as
+	// ReasonSkillBundleUnavailable: it is a local scheduling/admission fault,
+	// not an agent or provider error.
+	//
+	// Why this is its own reason and not a retry entry on
+	// agent_error.provider_capacity_or_rate_limit (STOE-1760): that bucket also
+	// carries genuine provider 429 / 529 rate limits, and putting the whole
+	// bucket on the retry allowlist would retry real upstream rate limiting —
+	// which the delivery order forbids. The Fleet refusal is a distinct, local,
+	// transient capacity signal with an unambiguous wire witness
+	// ("...no capacity available for a new session binding..."), so it gets a
+	// dedicated reason the classifier recognises before the broad capacity rule
+	// and that is the only capacity-shaped reason on the retry allowlist.
+	// Retryable and bounded by the task's existing max_attempts: the capacity
+	// frees up on its own, so a bounded retry converges. Written by
+	// taskfailure.Classify / NormalizeDaemonReason from the Fleet door's
+	// ADMISSION_NO_CAPACITY_MESSAGE witness.
+	ReasonFleetAdmissionNoCapacity Reason = "fleet_admission_no_capacity"
+
 	// ReasonRuntimeCLITimeout: a local runtime CLI the daemon must call
 	// during task preparation did not answer within its deadline — today
 	// that is OpenClaw config discovery (`openclaw config file`), which on
@@ -213,6 +232,13 @@ const (
 	// dispatch.ReasonRuntimeAccessDenied so admission blocks and persisted
 	// settlement failures surface the same recovery guidance.
 	ReasonRuntimeAccessDenied Reason = "runtime_access_denied"
+
+	// Per-run execution budgets are platform-enforced terminal reasons.
+	ReasonTurnsExhausted     Reason = "turns_exhausted"
+	ReasonToolCallsExhausted Reason = "tool_calls_exhausted"
+	ReasonTokensExhausted    Reason = "tokens_exhausted"
+	ReasonNoProgress         Reason = "no_progress"
+	ReasonDeadlineExceeded   Reason = "deadline_exceeded"
 
 	// Agent process side: failure surfaced by the agent CLI / SDK as
 	// an error string. Classify(rawError) is responsible for picking
@@ -289,7 +315,7 @@ const (
 	ReasonAgentUnknown Reason = "agent_error.unknown"
 )
 
-// allReasons is the canonical ordered list of the 32 reasons. Order is
+// allReasons is the canonical ordered list of the 38 reasons. Order is
 // stable so callers (e.g. Prometheus collectors that pre-warm series via
 // AllReasons) can build deterministic label sets across restarts.
 //
@@ -314,10 +340,16 @@ var allReasons = []Reason{
 	ReasonAgentBlocked,
 	ReasonAPIInvalidRequest,
 	ReasonSkillBundleUnavailable,
+	ReasonFleetAdmissionNoCapacity,
 	ReasonRuntimeCLITimeout,
 	ReasonEnvironmentPrepareFailed,
 	ReasonInvalidTaskIdentity,
 	ReasonRuntimeAccessDenied,
+	ReasonTurnsExhausted,
+	ReasonToolCallsExhausted,
+	ReasonTokensExhausted,
+	ReasonNoProgress,
+	ReasonDeadlineExceeded,
 
 	// Agent process side: provider errors.
 	ReasonAgentProviderAuthOrAccess,

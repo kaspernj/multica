@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/testutil"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 func TestGuestSquadWorkerReplayRequiresPlannedInput_GH8301(t *testing.T) {
@@ -260,13 +262,8 @@ func TestCreateComment_WorkerAgentCommentWakesSquadLeader_MUL4015(t *testing.T) 
 	}
 }
 
-// TestCreateComment_WorkerAgentCommentQueuesSeparatelyFromLeaderAssignment
-// pins the dedup behavior: when the squad leader ALREADY has a queued or
-// dispatched task on the issue, a worker's completion comment does not double-
-// enqueue a second leader task. This is the desired "coalescing" behavior in
-// production — the leader is going to run once and will observe the worker's
-// comment in that run. Regression coverage so nobody drops the dedup and
-// starts stacking duplicate leader runs.
+// A worker result gets its own leader leg and waits for the queued
+// assignment to release the issue/agent slot.
 func TestCreateComment_WorkerAgentCommentQueuesSeparatelyFromLeaderAssignment(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
@@ -300,10 +297,12 @@ func TestCreateComment_WorkerAgentCommentQueuesSeparatelyFromLeaderAssignment(t 
 	if err := testPool.QueryRow(ctx, `SELECT runtime_id FROM agent WHERE id = $1`, fx.LeaderID).Scan(&leaderRuntimeID); err != nil {
 		t.Fatalf("load leader runtime: %v", err)
 	}
-	if _, err := testPool.Exec(ctx, `
+	var assignmentID string
+	if err := testPool.QueryRow(ctx, `
 		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, is_leader_task, originator_user_id, accountable_user_id)
 		VALUES ($1, $2, $3, 'queued', TRUE, $4, $4)
-	`, fx.LeaderID, leaderRuntimeID, issueID, testUserID); err != nil {
+		RETURNING id
+	`, fx.LeaderID, leaderRuntimeID, issueID, testUserID).Scan(&assignmentID); err != nil {
 		t.Fatalf("seed queued leader task: %v", err)
 	}
 
@@ -320,16 +319,56 @@ func TestCreateComment_WorkerAgentCommentQueuesSeparatelyFromLeaderAssignment(t 
 		t.Fatalf("CreateComment: expected 201, got %d: %s", w.Code, w.Body.String())
 	}
 
-	// The new comment thread queues independently of the assignment run.
-	var leaderTasks int
-	if err := testPool.QueryRow(ctx, `
-		SELECT count(*) FROM agent_task_queue
-		WHERE issue_id = $1 AND agent_id = $2 AND status = 'queued' AND is_leader_task = TRUE
-	`, issueID, fx.LeaderID).Scan(&leaderTasks); err != nil {
-		t.Fatalf("count leader tasks: %v", err)
+	var comment struct{ ID string }
+	if err := json.Unmarshal(w.Body.Bytes(), &comment); err != nil || comment.ID == "" {
+		t.Fatalf("read worker result comment: %q / %v", comment.ID, err)
 	}
-	if leaderTasks != 2 {
-		t.Fatalf("expected separate assignment and comment tasks, got %d", leaderTasks)
+
+	tasks, err := testHandler.Queries.ListTasksByIssue(ctx, fx.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queued, deferred int
+	var result db.AgentTaskQueue
+	for _, task := range tasks {
+		if uuidToString(task.AgentID) != fx.LeaderID {
+			continue
+		}
+		switch task.Status {
+		case "queued":
+			queued++
+			if uuidToString(task.ID) != assignmentID || task.TriggerCommentID.Valid {
+				t.Fatalf("assignment queue leg changed: %+v", task)
+			}
+		case "deferred":
+			deferred++
+			result = task
+		}
+	}
+	if queued != 1 || deferred != 1 || !result.IsLeaderTask ||
+		uuidToString(result.TriggerCommentID) != comment.ID ||
+		uuidToString(result.CommentThreadID) != comment.ID {
+		t.Fatalf("expected one queued assignment and one deferred worker result, got %d/%d: %+v", queued, deferred, result)
+	}
+
+	refreshClaimTestRuntime(t, leaderRuntimeID)
+	claim := db.ClaimAgentTaskParams{
+		AgentID: parseUUID(fx.LeaderID), RuntimeID: parseUUID(leaderRuntimeID), PrepareLeaseSecs: 60, RuntimeStaleSecs: 120,
+	}
+	first, err := testHandler.Queries.ClaimAgentTask(ctx, claim)
+	if err != nil || uuidToString(first.ID) != assignmentID {
+		t.Fatalf("claim assignment first: %s / %v", uuidToString(first.ID), err)
+	}
+	dbfx.Exec(t, "UPDATE agent_task_queue SET status='completed', completed_at=now() WHERE id=$1", assignmentID)
+	promoted, err := testHandler.Queries.PromoteDueDeferredTasksForRuntime(ctx, db.PromoteDueDeferredTasksForRuntimeParams{
+		RuntimeID: claim.RuntimeID, RuntimeStaleSecs: claim.RuntimeStaleSecs,
+	})
+	if err != nil || len(promoted) != 1 || promoted[0].ID != result.ID {
+		t.Fatalf("promote worker result: %v / %v", promoted, err)
+	}
+	second, err := testHandler.Queries.ClaimAgentTask(ctx, claim)
+	if err != nil || second.ID != result.ID || uuidToString(second.TriggerCommentID) != comment.ID {
+		t.Fatalf("claim worker result with its input: %+v / %v", second, err)
 	}
 }
 

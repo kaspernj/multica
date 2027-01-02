@@ -25,6 +25,9 @@
 export const REASONS = new Set([
   // Platform / scheduler side.
   "queued_expired",
+  // STOE-3000: unstarted work cancelled by the platform, not a broken run.
+  "issue_closed",
+  "superseded_by_newer_run",
   "runtime_offline",
   "runtime_reconnect_timeout",
   "runtime_recovery",

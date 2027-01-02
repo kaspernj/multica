@@ -66,8 +66,21 @@ var agentRestoreCmd = &cobra.Command{
 var agentTasksCmd = &cobra.Command{
 	Use:   "tasks <id>",
 	Short: "List runs for an agent",
-	Args:  exactArgs(1),
-	RunE:  runAgentTasks,
+	Long: `List an agent's runs, newest page first.
+
+--limit is the page size (1 to 200, default 200). With --output json a page is
+an envelope: {"tasks": [...], "next_cursor": ...}. next_cursor is null on the
+final page; pass it unchanged as --before to read the next one. In table mode
+the same continuation is reported on stderr.
+
+A cursor is the boundary row's timestamp and run id joined by a pipe, and the
+timestamp keeps its microseconds, e.g.
+"2026-12-06T12:40:56.061572Z|01a24b5f-2401-7c00-8b97-bd9f0515a4cd".
+Copy next_cursor rather than building one: a cursor is only as exact as the
+field it was read from, and a cursor that loses the fraction of a second skips
+every other run created inside that second.`,
+	Args: exactArgs(1),
+	RunE: runAgentTasks,
 }
 
 var agentAvatarCmd = &cobra.Command{
@@ -220,7 +233,7 @@ func init() {
 	// agent tasks
 	agentTasksCmd.Flags().String("output", "table", "Output format: table or json")
 	agentTasksCmd.Flags().Int("limit", 200, "Maximum runs per page (1-200)")
-	agentTasksCmd.Flags().String("before", "", "Cursor from the previous page")
+	agentTasksCmd.Flags().String("before", "", "Continue from the previous page's next_cursor: \"<created_at with microseconds>|<run id>\"")
 
 	// agent avatar
 	agentAvatarCmd.Flags().String("file", "", "Path to the avatar image file (required)")
@@ -910,12 +923,20 @@ func runAgentTasks(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("list agent runs: %w", err)
 	}
-	if cursor := responseHeaders.Get("X-Agent-Tasks-Next-Cursor"); cursor != "" {
-		fmt.Fprintf(cmd.ErrOrStderr(), "More runs available; use --before %q to fetch the next page.\n", cursor)
-	}
+	cursor := responseHeaders.Get("X-Agent-Tasks-Next-Cursor")
 
 	if output == "json" {
-		return cli.PrintJSON(os.Stdout, tasks)
+		// The continuation belongs in the payload. A caller that keeps stdout
+		// parseable cannot read a stderr hint, and the only alternative it has
+		// left is rebuilding the cursor from a row it already holds.
+		var nextCursor any
+		if cursor != "" {
+			nextCursor = cursor
+		}
+		return cli.PrintJSON(os.Stdout, map[string]any{
+			"tasks":       tasks,
+			"next_cursor": nextCursor,
+		})
 	}
 
 	headers := []string{"ID", "ISSUE_ID", "STATUS", "CREATED_AT"}
@@ -929,6 +950,9 @@ func runAgentTasks(cmd *cobra.Command, args []string) error {
 		})
 	}
 	cli.PrintTable(os.Stdout, headers, rows)
+	if cursor != "" {
+		fmt.Fprintf(cmd.ErrOrStderr(), "More runs available; use --before %q to fetch the next page.\n", cursor)
+	}
 	return nil
 }
 

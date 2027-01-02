@@ -303,8 +303,10 @@ func TestClaimTaskByRuntime_ChatProjectContext(t *testing.T) {
 		t.Fatalf("create project resource: %v", err)
 	}
 
-	agentID := createHandlerTestAgent(t, "ChatProjectClaimAgent", []byte("[]"))
-	runtimeID := handlerTestRuntimeID(t)
+	// A fresh runtime so the claim is not rejected by the suite-seeded
+	// runtime's heartbeat aging past the 150s claim freshness cutoff.
+	runtimeID := dbfx.Runtime(t, "Claim chat project context")
+	agentID := dbfx.Agent(t, "ChatProjectClaimAgent", runtimeID)
 	sessionID := createChatSessionWithProjectForTest(t, agentID, projectID)
 	if _, err := testPool.Exec(ctx, `
 		INSERT INTO chat_message (chat_session_id, role, content)

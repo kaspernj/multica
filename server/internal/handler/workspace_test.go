@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -601,6 +602,8 @@ RETURNING id
 `, neighborSlug).Scan(&neighborWorkspaceID)
 	t.Cleanup(func() {
 		for _, workspaceID := range []string{targetWorkspaceID, neighborWorkspaceID} {
+			_, _ = testPool.Exec(context.Background(), `DELETE FROM rampway_completion_receipt WHERE workspace_id = $1`, workspaceID)
+			_, _ = testPool.Exec(context.Background(), `DELETE FROM rampway_completion_binding WHERE workspace_id = $1`, workspaceID)
 			_, _ = testPool.Exec(context.Background(), `DELETE FROM workspace WHERE id = $1`, workspaceID)
 			_, _ = testPool.Exec(context.Background(), `DELETE FROM task_usage_hourly_dirty WHERE workspace_id = $1`, workspaceID)
 			_, _ = testPool.Exec(context.Background(), `DELETE FROM runtime_profile WHERE workspace_id = $1`, workspaceID)
@@ -656,11 +659,31 @@ INSERT INTO channel_media_pending_object (
 )
 VALUES ($1, $2, gen_random_uuid(), 's3://workspace-delete/tenant-isolation')
 `, fixture.mediaKey, fixture.workspaceID)
+		// Shared event and run IDs make a teardown scoped only by run or mount
+		// distinguishable from a workspace-scoped teardown. The second receipt
+		// represents an authenticated delivery that never acquired a binding.
+		dbfx.Exec(t, `
+INSERT INTO rampway_completion_binding (workspace_id, scope, run_id, revision, source_task_id)
+VALUES ($1, 'production', '20000000-0000-4000-8000-000000000001', 'revision', gen_random_uuid())
+`, fixture.workspaceID)
+		dbfx.Exec(t, `
+INSERT INTO rampway_completion_receipt (workspace_id, scope, event_id, run_id, revision, body)
+VALUES
+    ($1, 'production', '20000000-0000-4000-8000-000000000002', '20000000-0000-4000-8000-000000000001', 'revision', '{}'::bytea),
+    ($1, 'production', '20000000-0000-4000-8000-000000000003', '20000000-0000-4000-8000-000000000004', 'revision', '{}'::bytea)
+`, fixture.workspaceID)
 	}
 
 	request := newRequest(http.MethodDelete, "/api/workspaces/"+targetWorkspaceID, nil)
 	request = withURLParam(request, "id", targetWorkspaceID)
 	testutil.Call(t, testHandler.DeleteWorkspace, request).Want(http.StatusNoContent)
+
+	// A stale receiver configuration must not revive rows after teardown.
+	scope := rampwayCompletionScope{WorkspaceID: parseUUID(targetWorkspaceID)}
+	err := testHandler.recordRampwayCompletion(request, "production", scope, rampwayCompletionBinding{}, rampwayCompletionEvent{}, nil)
+	if !errors.Is(err, errRampwayWorkspaceGone) {
+		t.Fatalf("receipt after workspace teardown returned %v, want workspace unavailable", err)
+	}
 
 	for table, predicate := range map[string]string{
 		"workspace":                    "id",
@@ -677,6 +700,20 @@ SELECT COUNT(*) FROM `+table+` WHERE `+predicate+` = $1
 `, neighborWorkspaceID).Scan(&count)
 		if count != 1 {
 			t.Fatalf("neighbor %s rows = %d, want 1", table, count)
+		}
+	}
+
+	for table, neighborCount := range map[string]int{
+		"rampway_completion_binding": 1,
+		"rampway_completion_receipt": 2,
+	} {
+		var deleted, neighbor int
+		dbfx.QueryRow(t, `
+SELECT count(*) FILTER (WHERE workspace_id = $1), count(*) FILTER (WHERE workspace_id = $2)
+FROM `+table+` WHERE workspace_id IN ($1, $2)
+`, targetWorkspaceID, neighborWorkspaceID).Scan(&deleted, &neighbor)
+		if deleted != 0 || neighbor != neighborCount {
+			t.Fatalf("%s rows after teardown: target=%d, neighbor=%d; want 0 and %d", table, deleted, neighbor, neighborCount)
 		}
 	}
 

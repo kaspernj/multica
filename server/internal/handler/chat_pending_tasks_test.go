@@ -409,7 +409,11 @@ func TestPendingQueueHeadMatchesClaimForEqualCreatedAt(t *testing.T) {
 		t.Skip("database not available")
 	}
 	ctx := context.Background()
-	agentID := createHandlerTestAgent(t, "Pending Equal Timestamp Agent", []byte("[]"))
+	// Give the claim a fresh heartbeat independent of total suite runtime: the
+	// suite-seeded runtime ages past the 150s claim freshness cutoff before
+	// this late-suite test runs, and the claim SQL rejects it.
+	runtimeID := dbfx.Runtime(t, "Pending equal timestamp")
+	agentID := dbfx.Agent(t, "Pending Equal Timestamp Agent", runtimeID)
 	sessionID := createHandlerTestChatSession(t, agentID)
 
 	lowID := uuid.New()
@@ -422,7 +426,7 @@ func TestPendingQueueHeadMatchesClaimForEqualCreatedAt(t *testing.T) {
 				id, agent_id, runtime_id, status, priority, chat_session_id, created_at
 			)
 			VALUES ($1, $2, $3, 'queued', 2, $4, '2026-07-29T01:00:00Z')
-		`, taskID, agentID, handlerTestRuntimeID(t), sessionID); err != nil {
+		`, taskID, agentID, runtimeID, sessionID); err != nil {
 			t.Fatalf("insert equal-timestamp task %s: %v", taskID, err)
 		}
 	}

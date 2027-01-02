@@ -460,16 +460,9 @@ func TestFailTaskAndRerunConcurrently_NonAssigneeTarget(t *testing.T) {
 	}
 }
 
-// TestPromoteDueDeferred_ToleratesConcurrentUncommittedEnqueue covers the one
-// window the in-query NOT EXISTS fence cannot: an enqueue that has not committed
-// yet is invisible to it, so promotion still walks into the unique index and
-// waits on the other transaction's lock, receiving 23505 once it commits.
-//
-// The fix is tolerance rather than prevention. This is a self-healing blip — the
-// next tick sees the committed row and skips cleanly — so the only thing that
-// must hold is that one contended row does not fail the claim call. Before that
-// tolerance, the single-runtime path returned the error outright and the batch
-// path failed the claim for every runtime in the set.
+// A still-uncommitted enqueue is invisible to the promotion query. The
+// nonblocking issue/agent lock must leave the contender deferred without
+// delaying the claim loop or losing the already reserved queued slot.
 func TestPromoteDueDeferred_ToleratesConcurrentUncommittedEnqueue(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
@@ -512,50 +505,13 @@ func TestPromoteDueDeferred_ToleratesConcurrentUncommittedEnqueue(t *testing.T) 
 		t.Fatalf("insert uncommitted competitor: %v", err)
 	}
 
-	// Commit the competitor only once some backend is waiting on its
-	// transaction, so promotion is handed 23505 when the lock releases. In this
-	// test only promotion writes the contended index entry, so that waiter is
-	// promotion parked on it; a fixed delay could elapse before promotion even
-	// reached the index and pass without exercising the race.
-	holderPID := holderBackendPID(t, ctx, tx)
-	promoted := make(chan error, 1)
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		promoted <- testHandler.TaskService.PromoteDueDeferredTasksForRuntime(ctx, parseUUID(runtimeID))
-	}()
-	defer func() {
-		cancel()
-		tx.Rollback(context.Background())
-		<-finished
-	}()
-	if !waitForWaiterBlockedBy(t, holderPID, 10*time.Second) {
-		select {
-		case err := <-promoted:
-			t.Logf("promotion returned before the expected index wait: %v", err)
-		default:
-			t.Log("promotion has not returned")
-		}
-		probeCtx, probeCancel := context.WithTimeout(context.Background(), time.Second)
-		defer probeCancel()
-		var activity string
-		err := testPool.QueryRow(probeCtx, `
-			SELECT COALESCE(jsonb_agg(jsonb_build_object(
-				'pid', pid, 'state', state, 'wait_type', wait_event_type,
-				'wait', wait_event, 'blockers', pg_blocking_pids(pid), 'query', query
-			))::text, '[]') FROM pg_stat_activity
-			WHERE datname = current_database()
-			  AND (pid = $1 OR cardinality(pg_blocking_pids(pid)) > 0)
-		`, holderPID).Scan(&activity)
-		t.Logf("pool acquired=%d max=%d; activity=%s; probe error=%v",
-			testPool.Stat().AcquiredConns(), testPool.Stat().MaxConns(), activity, err)
-		t.Fatal("promotion never blocked on the uncommitted competitor's index entry")
+	probeCtx, probeCancel := context.WithTimeout(ctx, time.Second)
+	defer probeCancel()
+	if err := testHandler.TaskService.PromoteDueDeferredTasksForRuntime(probeCtx, parseUUID(runtimeID)); err != nil {
+		t.Fatalf("promotion must return while the competing enqueue holds the slot: %v", err)
 	}
-	if err := tx.Commit(context.Background()); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit competitor: %v", err)
-	}
-	if err := <-promoted; err != nil {
-		t.Fatalf("a single contended row must not fail the claim: %v", err)
 	}
 	if got := taskStatusByID(t, deferredID); got != "deferred" {
 		t.Fatalf("contended task must stay deferred, got %q", got)

@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/multica-ai/multica/server/internal/testutil"
 )
 
@@ -108,6 +110,56 @@ func TestListAgentTasksPagination(t *testing.T) {
 	}
 }
 
+// The boundary row a page ends on is the cursor the next page starts from, so
+// the row must carry the cursor's precision. Rendered at whole seconds it
+// reads as earlier than itself, and a caller that rebuilds the cursor from it
+// silently skips every run sharing that second.
+func TestListAgentTasksRowTimestampKeepsCursorPrecision(t *testing.T) {
+	runtimeID := dbfx.Runtime(t, "cursor precision runtime")
+	agentID := dbfx.Agent(t, "cursor precision agent", runtimeID)
+	// One second, three runs: only the microseconds separate them.
+	second := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	ids := make([]string, 3)
+	for i, microseconds := range []int64{400111, 300222, 200333} {
+		ids[i] = dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id": runtimeID,
+			"status":     "completed",
+			"created_at": second.Add(time.Duration(microseconds) * time.Microsecond),
+		})
+	}
+
+	readPage := func(before string) ([]AgentTaskResponse, string) {
+		t.Helper()
+		req := withURLParam(newRequest(http.MethodGet, "/api/agents/"+agentID+"/tasks?limit=2&before="+url.QueryEscape(before), nil), "id", agentID)
+		var tasks []AgentTaskResponse
+		response := testutil.Call(t, testHandler.ListAgentTasks, req).Want(http.StatusOK)
+		response.JSON(&tasks)
+		return tasks, response.Header().Get(HeaderAgentTasksNextCursor)
+	}
+
+	page, serverCursor := readPage("")
+	if len(page) != 2 || page[0].ID != ids[0] || page[1].ID != ids[1] {
+		t.Fatalf("first page = %+v, want %v then %v", page, ids[0], ids[1])
+	}
+	if !strings.Contains(page[1].CreatedAt, ".") {
+		t.Fatalf("boundary row lost the sub-second precision its cursor carries: %q", page[1].CreatedAt)
+	}
+	rowCursor := page[1].CreatedAt + "|" + page[1].ID
+	if rowCursor != serverCursor {
+		t.Fatalf("cursor rebuilt from the boundary row = %q, server cursor = %q", rowCursor, serverCursor)
+	}
+
+	for _, before := range []string{serverCursor, rowCursor} {
+		next, lastCursor := readPage(before)
+		if len(next) != 1 || next[0].ID != ids[2] {
+			t.Fatalf("page after %s = %+v, want only %v", before, next, ids[2])
+		}
+		if lastCursor != "" {
+			t.Fatalf("final page still has a cursor: %q", lastCursor)
+		}
+	}
+}
+
 func TestAgentActivityDurationUsesAllRuns(t *testing.T) {
 	runtimeID := dbfx.Runtime(t, "duration runtime")
 	agentID := dbfx.Agent(t, "duration agent", runtimeID)
@@ -153,11 +205,16 @@ func TestListAgentTasksPageBoundaries(t *testing.T) {
 			agentID := dbfx.Agent(t, "history boundary agent", runtimeID)
 			now := time.Now().UTC().Truncate(time.Microsecond)
 			// Deliberately reverse UUID and time order: created_at must be the
-			// primary sort key, not UUID order or insertion order.
+			// primary sort key, not UUID order or insertion order. The id prefix
+			// is random per subtest: the lane's packages share one database, and
+			// the fixture cleanup ignores a failed DELETE, so a fixed id left
+			// behind by one subtest would collide with the next one's insert.
+			prefix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 			expected := make([]string, count)
 			for i := 0; i < count; i++ {
+				hex := prefix + fmt.Sprintf("%020d", i+1)
 				expected[i] = dbfx.Task(t, agentID, testutil.Cols{
-					"id":         fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1),
+					"id":         hex[:8] + "-" + hex[8:12] + "-" + hex[12:16] + "-" + hex[16:20] + "-" + hex[20:],
 					"runtime_id": runtimeID, "status": "completed",
 					"created_at": now.Add(-time.Duration(i) * time.Microsecond),
 				})

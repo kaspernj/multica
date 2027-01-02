@@ -1022,6 +1022,8 @@
     "cancelled_by_actor": "Annulée par {{name}}",
     "reasons": {
       "queued_expired": "Délai d'attente dans la file expiré",
+      "issue_closed": "Annulée à la fermeture de la tâche",
+      "superseded_by_newer_run": "Remplacée par une exécution plus récente",
       "runtime_offline": "Daemon hors ligne",
       "runtime_reconnect_timeout": "Le démon ne s'est pas reconnecté à temps",
       "runtime_recovery": "Daemon redémarré",

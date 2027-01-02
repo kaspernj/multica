@@ -109,11 +109,10 @@ func TestClaimTask_IssueProjectInForeignWorkspace_DegradesToWorkspaceRepos(t *te
 	})
 	_, foreignProjectID := foreignWorkspaceWithProject(t, "foreign-issue-project-ws", "FIP")
 
-	var agentID, runtimeID string
-	dbfx.QueryRow(t,
-		`SELECT id, runtime_id FROM agent WHERE workspace_id = $1 LIMIT 1`,
-		testWorkspaceID,
-	).Scan(&agentID, &runtimeID)
+	// A fresh runtime so the claim is not rejected by the suite-seeded
+	// runtime's heartbeat aging past the 150s claim freshness cutoff.
+	runtimeID := dbfx.Runtime(t, "Claim foreign issue project")
+	agentID := dbfx.Agent(t, "Claim foreign issue project", runtimeID)
 
 	issueID := dbfx.Issue(t, "issue pointing at a foreign project", testutil.Cols{
 		"project_id": foreignProjectID,
@@ -240,11 +239,10 @@ func TestClaimTask_ProjectResourceFromForeignWorkspace_IsFilteredOut(t *testing.
 		"position":      2,
 	})
 
-	var agentID, runtimeID string
-	dbfx.QueryRow(t,
-		`SELECT id, runtime_id FROM agent WHERE workspace_id = $1 LIMIT 1`,
-		testWorkspaceID,
-	).Scan(&agentID, &runtimeID)
+	// A fresh runtime so the claim is not rejected by the suite-seeded
+	// runtime's heartbeat aging past the 150s claim freshness cutoff.
+	runtimeID := dbfx.Runtime(t, "Claim mismatched project resource")
+	agentID := dbfx.Agent(t, "Claim mismatched project resource", runtimeID)
 
 	issueID := dbfx.Issue(t, "issue with a mismatched project resource", testutil.Cols{
 		"project_id": projectID,
@@ -291,11 +289,10 @@ func TestClaimTask_AutopilotRunOnlyForeignWorkspace_CancelsTask(t *testing.T) {
 		t.Skip("database not available")
 	}
 
-	var localAgentID, localRuntimeID string
-	dbfx.QueryRow(t,
-		`SELECT id, runtime_id FROM agent WHERE workspace_id = $1 LIMIT 1`,
-		testWorkspaceID,
-	).Scan(&localAgentID, &localRuntimeID)
+	// A fresh runtime so the claim is not rejected by the suite-seeded
+	// runtime's heartbeat aging past the 150s claim freshness cutoff.
+	localRuntimeID := dbfx.Runtime(t, "Claim foreign autopilot")
+	localAgentID := dbfx.Agent(t, "Claim foreign autopilot", localRuntimeID)
 
 	foreignWorkspaceID, foreignProjectID := foreignWorkspaceWithProject(t, "foreign-autopilot-ws", "FAW")
 

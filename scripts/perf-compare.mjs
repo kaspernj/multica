@@ -19,7 +19,7 @@
  * measures exactly one of them.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect, createServer } from "node:net";
@@ -91,12 +91,49 @@ function removeCheckout(checkout) {
 const groupAlive = (pgid) => {
   try {
     process.kill(-pgid, 0);
-    return true;
   } catch (error) {
     // ESRCH: no process left in the group. EPERM would mean one exists that
     // we may not signal — alive, as far as teardown is concerned.
     return error.code === "EPERM";
   }
+  // kill(-pgid, 0) also succeeds for an unreaped zombie. A killed descendant
+  // whose parent has exited is reparented to the init of its PID namespace,
+  // and inside an init-less container nothing ever reaps it. A zombie holds
+  // no ports, pipes or memory, so a group whose remaining members are all
+  // zombies is gone for teardown purposes.
+  return groupHasLiveMember(pgid);
+};
+
+/**
+ * Whether any process in process group pgid is more than a zombie. Without a
+ * readable /proc (non-Linux) the strict answer stands, so the caller keeps
+ * waiting exactly as before.
+ */
+const groupHasLiveMember = (pgid) => {
+  if (process.platform !== "linux") return true;
+  let entries;
+  try {
+    entries = readdirSync("/proc");
+  } catch {
+    return true;
+  }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat;
+    try {
+      stat = readFileSync(`/proc/${name}/stat`, "utf8");
+    } catch {
+      continue; // the member vanished mid-scan; the next kill(-pgid, 0) decides
+    }
+    // comm may contain spaces and parentheses; parsing starts after the last ")".
+    const end = stat.lastIndexOf(")");
+    if (end < 0) continue;
+    const fields = stat.slice(end + 2).trim().split(/\s+/);
+    if (fields.length < 3) continue;
+    if (Number(fields[2]) !== pgid) continue;
+    if (fields[0] !== "Z") return true; // a live member holds the group
+  }
+  return false; // only zombies remain (or nothing at all) — nothing live holds it
 };
 
 /**

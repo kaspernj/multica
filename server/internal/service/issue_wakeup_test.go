@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -16,7 +17,14 @@ import (
 
 func wakeFixture(t *testing.T) (principalFixture, *IssueWakeupService, pgtype.UUID, string) {
 	t.Helper()
-	f, owner := newPrincipalFixture(t)
+	return wakeFixtureOnPool(t, newResolveOriginatorPool(t))
+}
+
+// wakeFixtureOnPool builds the same fixture on an explicitly supplied pool;
+// isolation-sensitive tests pass a dedicated database (see IsolatedDB).
+func wakeFixtureOnPool(t *testing.T, pool *pgxpool.Pool) (principalFixture, *IssueWakeupService, pgtype.UUID, string) {
+	t.Helper()
+	f, owner := newPrincipalFixtureOnPool(t, pool)
 	if err := f.q.SeedIssueStatusEntries(context.Background(), parseTestUUID(t, f.WorkspaceID)); err != nil {
 		t.Fatal(err)
 	}

@@ -11,15 +11,25 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 func TestIssueWakeupBusyRuleDoesNotBlockOtherWorkspace(t *testing.T) {
+	// Sibling packages install row-scoped fault triggers with CREATE/DROP
+	// TRIGGER on the shared agent_task_queue. That DDL queues a relation lock
+	// behind this test's blocker even when its WHEN clause targets one row, and
+	// a queued DDL parks the unrelated dispatch's INSERT behind it, so one pass
+	// on the shared pool transiently reads "unrelated rule not dispatched: 0".
+	// Run on a dedicated database instead — the isolation pattern
+	// task_claim_trigger_test.go uses for trigger DDL — so no sibling DDL can
+	// reach this test and the single-pass assertion stays deterministic.
+	iso := testutil.IsolatedDB(t, sharedTestPool(t).Config().ConnString())
 	for _, lock := range []string{"issue", "rule", "task", "workspace"} {
 		t.Run(lock, func(t *testing.T) {
-			f, s, issue, agent := wakeFixture(t)
-			other, _, otherIssue, otherAgent := wakeFixture(t)
+			f, s, issue, agent := wakeFixtureOnPool(t, iso)
+			other, _, otherIssue, otherAgent := wakeFixtureOnPool(t, iso)
 			first := wakeCreate(t, f, s, issue, WakeupInput{AgentID: agent, Kind: "event", Mode: "continuous", EventTypes: []string{"comment.created"}, Instruction: "first"})
 			second := wakeCreate(t, other, s, otherIssue, WakeupInput{AgentID: otherAgent, Kind: "event", EventTypes: []string{"comment.created"}, Instruction: "second"})
 			f.Comment(t, util.UUIDToString(issue), "first")
@@ -60,9 +70,7 @@ func TestIssueWakeupBusyRuleDoesNotBlockOtherWorkspace(t *testing.T) {
 				t.Fatal("busy rule consumed batch deadline")
 			}
 			// The blocker is only needed during TickWorkspaces. Release it before
-			// reading through another connection: a parallel test's DROP TRIGGER
-			// can queue an exclusive table lock behind holder and block that read,
-			// preventing the deferred rollback from ever running.
+			// reading through another connection so the read never waits on it.
 			if err := holder.Rollback(context.Background()); err != nil {
 				t.Fatal(err)
 			}

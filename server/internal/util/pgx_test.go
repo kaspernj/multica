@@ -128,3 +128,17 @@ func TestTimestampToNanoPtrPreservesSubSecondPrecision(t *testing.T) {
 		t.Fatalf("TimestampToNanoPtr invalid = %v, want nil", got)
 	}
 }
+
+func TestTimestampToNanoStringPreservesSubSecondPrecision(t *testing.T) {
+	value := pgtype.Timestamptz{
+		Time:  time.Date(2026, time.December, 6, 12, 40, 56, 61572000, time.UTC),
+		Valid: true,
+	}
+	got := TimestampToNanoString(value)
+	if got != "2026-12-06T12:40:56.061572Z" {
+		t.Fatalf("TimestampToNanoString = %q, want microsecond-precise RFC3339", got)
+	}
+	if got := TimestampToNanoString(pgtype.Timestamptz{}); got != "" {
+		t.Fatalf("TimestampToNanoString invalid = %q, want empty", got)
+	}
+}

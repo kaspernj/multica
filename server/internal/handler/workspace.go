@@ -1210,6 +1210,12 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Fence Rampway writers before taking any workspace row locks. A writer
+	// with a continuation can then finish ordinary agent-first queue locking.
+	if err := qtx.LockWorkspaceRampwayCompletionDelete(r.Context(), requester.WorkspaceID); err != nil {
+		failWorkspaceDelete(w, r, workspaceID, "lock Rampway completion writers", err)
+		return
+	}
 	if _, err := qtx.LockWorkspaceForDelete(r.Context(), requester.WorkspaceID); err != nil {
 		failWorkspaceDelete(w, r, workspaceID, "lock workspace", err)
 		return
@@ -1297,6 +1303,15 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 			// batch jobs, so an unbounded wait here is what hangs the delete.
 			name: "lock task usage rollup",
 			run:  func() error { return qtx.LockTaskUsageRollupForWorkspaceDelete(ctx) },
+		},
+		// Remove Rampway events and bindings before their source and continuation tasks.
+		{
+			name: "delete Rampway completion receipts",
+			run:  func() error { return qtx.DeleteRampwayCompletionReceiptsForWorkspace(ctx, requester.WorkspaceID) },
+		},
+		{
+			name: "delete Rampway completion bindings",
+			run:  func() error { return qtx.DeleteRampwayCompletionBindingsForWorkspace(ctx, requester.WorkspaceID) },
 		},
 		{
 			// Bounded batches, after the rollup lock because it deletes

@@ -236,6 +236,13 @@ func handlerTestRuntimeID(t *testing.T) string {
 	return runtimeID
 }
 
+// Claim tests using the shared runtime need a heartbeat from the current
+// test, since its TestMain heartbeat can expire during a slow race run.
+func refreshClaimTestRuntime(t *testing.T, runtimeID string) {
+	t.Helper()
+	dbfx.Exec(t, "UPDATE agent_runtime SET last_seen_at = now() WHERE id = $1", runtimeID)
+}
+
 func createHandlerTestAgent(t *testing.T, name string, mcpConfig []byte) string {
 	t.Helper()
 

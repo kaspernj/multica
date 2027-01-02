@@ -682,6 +682,9 @@ func timestampToPtr(t pgtype.Timestamptz) *string   { return util.TimestampToPtr
 func timestampToNanoPtr(t pgtype.Timestamptz) *string {
 	return util.TimestampToNanoPtr(t)
 }
+func timestampToNanoString(t pgtype.Timestamptz) string {
+	return util.TimestampToNanoString(t)
+}
 func dateToPtr(d pgtype.Date) *string { return util.DateToPtr(d) }
 func uuidToPtr(u pgtype.UUID) *string { return util.UUIDToPtr(u) }
 

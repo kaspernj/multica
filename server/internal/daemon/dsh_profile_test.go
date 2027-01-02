@@ -722,13 +722,33 @@ func TestDshProvisionOutput(t *testing.T) {
 	})
 }
 
-// processAlive reports whether a pid still refers to a running process.
+// processAlive reports whether a pid still refers to a running process. A pid
+// that exited but was never reaped counts as gone: inside an init-less build
+// container a killed orphan reparents to an init that never reaps it, and
+// signal 0 keeps succeeding for the zombie forever, so reading it as alive
+// judges a dead process a survivor. Without a readable /proc record the
+// signal verdict stands, so hosts without /proc keep the old behavior.
 func processAlive(pid int) bool {
 	proc, err := os.FindProcess(pid)
 	if err != nil {
 		return false
 	}
-	return proc.Signal(syscall.Signal(0)) == nil
+	if proc.Signal(syscall.Signal(0)) != nil {
+		return false
+	}
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return true
+	}
+	end := strings.LastIndexByte(string(stat), ')')
+	if end < 0 || end+2 >= len(stat) {
+		return true
+	}
+	fields := strings.Fields(string(stat[end+2:]))
+	if len(fields) == 0 {
+		return true
+	}
+	return fields[0][0] != 'Z'
 }
 
 // Cancelling the daemon must stop the install's whole process tree. `dsh plugin`

@@ -1457,9 +1457,9 @@ describe("IssueDetail (shared)", () => {
 
     renderIssueDetail();
 
-    await waitFor(() => {
-      expect(screen.getByText("Implement authentication")).toBeInTheDocument();
-    });
+    // The breadcrumb commits with the loaded issue and is independent of the
+    // lazily mounted title editor, so it remains a stable readiness signal.
+    await screen.findByText("TES-1 Implement authentication");
 
     expect(screen.queryByTestId("panel-group")).not.toBeInTheDocument();
     expect(screen.queryByText("Properties")).not.toBeInTheDocument();
@@ -2920,12 +2920,19 @@ describe("IssueDetail (shared)", () => {
 
     it("restarts a comment landing that a timeline update cancels while it is still aligning", async () => {
       mockApiObj.listTasksByIssue.mockResolvedValue([]);
-      // The anchor keeps moving for 300ms, like reply heights settling, so the
-      // alignment loop is still running when the update arrives.
-      let driftStart = 0;
+      // Move the anchor by a controlled amount on each alignment read. The
+      // first read proves the loop is active; after the update, hold it at the
+      // settled position so the restarted landing has a deterministic target.
+      let alignmentReads = 0;
+      let anchorSettled = false;
+      let resolveFirstAlignment!: () => void;
+      const firstAlignment = new Promise<void>((resolve) => {
+        resolveFirstAlignment = resolve;
+      });
       const drift = () => {
-        driftStart ||= performance.now();
-        return Math.min(performance.now() - driftStart, 300);
+        alignmentReads += 1;
+        if (alignmentReads === 1) resolveFirstAlignment();
+        return anchorSettled ? 300 : alignmentReads * 2;
       };
       const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
         const container = this.closest<HTMLElement>("[data-tab-scroll-root]");
@@ -2938,17 +2945,19 @@ describe("IssueDetail (shared)", () => {
       try {
         const { queryClient } = renderIssueDetailWithHighlight("comment-2");
         await waitFor(() => expect(hasHighlightedCommentBackground(document.getElementById("comment-comment-2"))).toBe(true));
+        await firstAlignment;
         const container = document.querySelector<HTMLElement>("[data-tab-scroll-root]")!;
+        expect(alignmentReads).toBeGreaterThan(0);
+        expect(container.scrollTop).not.toBe(534);
         act(() => {
+          anchorSettled = true;
           queryClient.setQueryData<TimelineEntry[]>(["issues", "timeline", "issue-1"], (old) => [
             ...(old ?? []),
             { ...mockTimeline[0]!, id: "comment-late", content: "Arrived mid-landing", created_at: "2026-01-18T00:00:00Z" },
           ]);
         });
-        expect(driftStart).toBeGreaterThan(0);
-        expect(performance.now() - driftStart).toBeLessThan(300);
         // 250 + 300 drift - 16 top gap: where the comment sits once settled.
-        await waitFor(() => expect(container.scrollTop).toBe(534), { timeout: 2000 });
+        await waitFor(() => expect(container.scrollTop).toBe(534));
       } finally {
         rect.mockRestore();
       }

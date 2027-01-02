@@ -24,6 +24,7 @@ type Backend interface {
 
 // ExecOptions configures a single execution.
 type ExecOptions struct {
+	RunBudget RunBudget
 	// SkillInvocation is set only for validated member-authored skill selections.
 	SkillInvocation *SkillInvocation
 	// EnableTaskSupplement installs provider hooks only for runs whose daemon/server
@@ -188,6 +189,17 @@ type ExecOptions struct {
 	piMcpExtensionPath string
 }
 
+// RunBudget is the server-persisted budget snapshot for one task execution.
+// Zero limits are disabled; DeadlineAt is an absolute server-created time.
+type RunBudget struct {
+	MaxTurns          int64      `json:"max_turns,omitempty"`
+	MaxToolCalls      int64      `json:"max_tool_calls,omitempty"`
+	MaxTokens         int64      `json:"max_tokens,omitempty"`
+	NoProgressSeconds int64      `json:"no_progress_seconds,omitempty"`
+	DeadlineSeconds   int64      `json:"deadline_seconds,omitempty"`
+	DeadlineAt        *time.Time `json:"deadline_at,omitempty"`
+}
+
 // runContext derives the execution context for an agent subprocess from the
 // configured per-run timeout. A positive timeout imposes a hard wall-clock
 // deadline; a zero (or negative) timeout imposes NO deadline, leaving liveness
@@ -259,13 +271,14 @@ type Session struct {
 type MessageType string
 
 const (
-	MessageText       MessageType = "text"
-	MessageThinking   MessageType = "thinking"
-	MessageToolUse    MessageType = "tool-use"
-	MessageToolResult MessageType = "tool-result"
-	MessageStatus     MessageType = "status"
-	MessageError      MessageType = "error"
-	MessageLog        MessageType = "log"
+	MessageText         MessageType = "text"
+	MessageThinking     MessageType = "thinking"
+	MessageToolUse      MessageType = "tool-use"
+	MessageToolResult   MessageType = "tool-result"
+	MessageTurnComplete MessageType = "turn-complete"
+	MessageStatus       MessageType = "status"
+	MessageError        MessageType = "error"
+	MessageLog          MessageType = "log"
 )
 
 // Message is a unified event emitted by an agent during execution.

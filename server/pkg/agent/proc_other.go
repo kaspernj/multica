@@ -73,6 +73,15 @@ func waitProcessGroupGone(cmd *exec.Cmd, timeout time.Duration) bool {
 		if errors.Is(err, syscall.ESRCH) {
 			return true
 		}
+		// kill(-pid, 0) also succeeds for a zombie member. A killed process
+		// whose parent has exited is reparented to the init of its PID
+		// namespace, and inside an init-less container nothing ever reaps it:
+		// its /proc entry keeps the group alive forever. A zombie holds no
+		// pipes, locks or memory, so a group whose remaining members are all
+		// zombies is gone for every purpose this wait serves.
+		if groupOnlyZombies(cmd.Process.Pid) {
+			return true
+		}
 		if time.Now().After(deadline) {
 			return false
 		}

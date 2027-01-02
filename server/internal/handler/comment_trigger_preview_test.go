@@ -472,9 +472,14 @@ func TestCreateComment_ExplicitMentionQueuesDifferentThreadsIndependently(t *tes
 		t.Fatalf("preview source = %q, want %q", preview.Agents[0].Source, commentTriggerSourceMentionAgent)
 	}
 
-	postCommentForTriggerPreviewTest(t, issueID, map[string]any{"content": content + " again"})
-	if got := countQueuedCommentTriggerTasks(t, issueID, mentionedID); got != 2 {
-		t.Fatalf("separate thread queued tasks = %d, want 2", got)
+	second := postCommentForTriggerPreviewTest(t, issueID, map[string]any{"content": content + " again"})
+	if got := countQueuedCommentTriggerTasks(t, issueID, mentionedID); got != 1 {
+		t.Fatalf("separate thread queued tasks = %d, want 1", got)
+	}
+	var deferred int
+	dbfx.QueryRow(t, "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND status='deferred' AND trigger_comment_id=$3 AND comment_thread_id=$3", issueID, mentionedID, second).Scan(&deferred)
+	if deferred != 1 {
+		t.Fatalf("distinct thread deferred tasks = %d, want 1", deferred)
 	}
 }
 
@@ -605,6 +610,7 @@ func TestCreateComment_ThreadReplyDoesNotEscalateToAssignee(t *testing.T) {
 			if len(tasks) != 1 || uuidToString(tasks[0].AgentID) != ownerID || uuidToString(tasks[0].TriggerCommentID) != replyID {
 				t.Fatalf("reply must create only the thread owner's task, got %+v", tasks)
 			}
+			refreshClaimTestRuntime(t, uuidToString(tasks[0].RuntimeID))
 			primary, err := testHandler.TaskService.ClaimTask(ctx, parseUUID(ownerID))
 			if err != nil {
 				t.Fatal(err)
@@ -1051,11 +1057,16 @@ func TestPreviewCommentTriggers_AllSuppressesAssigneeAndNewThreadQueuesSeparatel
 		t.Fatalf("pending preview source = %q, want %q", pendingPreview.Agents[0].Source, commentTriggerSourceIssueAssignee)
 	}
 
-	postCommentForTriggerPreviewTest(t, issueID, map[string]any{
+	commentID := postCommentForTriggerPreviewTest(t, issueID, map[string]any{
 		"content": "can you continue here?",
 	})
-	if got := countQueuedCommentTriggerTasks(t, issueID, agentID); got != 2 {
-		t.Fatalf("assignment and new comment thread queued tasks = %d, want 2", got)
+	if got := countQueuedCommentTriggerTasks(t, issueID, agentID); got != 1 {
+		t.Fatalf("assignment and new comment thread queued tasks = %d, want 1", got)
+	}
+	var deferred int
+	dbfx.QueryRow(t, "SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 AND status='deferred' AND trigger_comment_id=$3", issueID, agentID, commentID).Scan(&deferred)
+	if deferred != 1 {
+		t.Fatalf("new comment thread deferred tasks = %d, want 1", deferred)
 	}
 }
 

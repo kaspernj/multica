@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { afterEach, describe, it, expect } from "vitest";
+import { afterAll, beforeAll, describe, it, expect } from "vitest";
 import {
   builderArgsForTarget,
   deriveVersion,
@@ -104,27 +104,54 @@ describe("deriveVersion (real git describe)", () => {
   // string handling. package.mjs now runs git with an argv array (no shell),
   // so the `v[0-9]*` match pattern reaches git as a literal argument
   // identically on every platform.
+  // One prepared repo is shared by the three tests below, which build on it
+  // in declaration order (no tags -> +semver tag -> +commit + nearer
+  // non-semver tag). The expensive git spawns (init + commit) run once in
+  // beforeAll under the standard hook budget; each test then adds only its
+  // delta (1-3 spawns) and the heaviest runs last, when git is warm.
+  // Measured on a stretched CI host, the old per-test initRepo made the
+  // FIRST real-git test pay every cold spawn — 4 spawns = 5723 ms, over the
+  // 5000 ms default budget — while a later 6-spawn sibling ran in 1595 ms.
+  // The cost was the cold first spawns, so amortising setup once and keeping
+  // per-test work minimal is what fits the standard budget. Nothing is
+  // skipped, weakened or given a custom timeout; all three still exercise
+  // the real `git describe` argv against real git.
   const repos = [];
+  let repo = null;
 
-  function initRepo() {
+  const runGit = (dir, ...args) =>
+    execFileSync(
+      "git",
+      [
+        "-c", "user.email=test@multica.ai",
+        "-c", "user.name=test",
+        "-c", "commit.gpgsign=false",
+        ...args,
+      ],
+      { cwd: dir, encoding: "utf-8" },
+    );
+
+  beforeAll(() => {
     const dir = mkdtempSync(join(tmpdir(), "multica-desktop-ver-"));
     repos.push(dir);
-    const run = (...args) =>
-      execFileSync("git", args, { cwd: dir, encoding: "utf-8" });
-    run("init", "-q");
-    run("config", "user.email", "test@multica.ai");
-    run("config", "user.name", "test");
-    run("config", "commit.gpgsign", "false");
-    run("commit", "-q", "--allow-empty", "-m", "root");
-    return { dir, run };
-  }
+    runGit(dir, "init", "-q");
+    runGit(dir, "commit", "-q", "--allow-empty", "-m", "root");
+    repo = { dir, run: (...args) => runGit(dir, ...args) };
+  });
 
-  afterEach(() => {
+  afterAll(() => {
     while (repos.length) rmSync(repos.pop(), { recursive: true, force: true });
   });
 
+  it("falls back to 0.0.0-g<hash> when no semver tag is reachable", () => {
+    // First in the chain: the prepared repo carries no tags yet, so
+    // `git describe --match 'v[0-9]*'` matches nothing and --always falls
+    // back to the bare commit hash.
+    expect(deriveVersion(repo.dir)).toMatch(/^0\.0\.0-g[0-9a-f]+$/);
+  });
+
   it("resolves a clean semver tag to its bare version", () => {
-    const { dir, run } = initRepo();
+    const { dir, run } = repo;
     run("tag", "v1.4.2");
     expect(deriveVersion(dir)).toBe("1.4.2");
   });
@@ -134,19 +161,15 @@ describe("deriveVersion (real git describe)", () => {
     // must not become the version. With the match pattern correctly reaching
     // git, describe skips it and reports the real vX.Y.Z tag. If the pattern
     // were mangled (e.g. quotes leaking through a shell) git would match
-    // nothing and the version would collapse to `0.0.0-…`.
-    const { dir, run } = initRepo();
-    run("tag", "v1.4.2");
+    // nothing and the version would collapse to `0.0.0-…`. Last in the
+    // chain, one commit past the v1.4.2 tag the clean-tag test placed on the
+    // root commit, so describe reports v1.4.2-1-g<hash>.
+    const { dir, run } = repo;
     run("commit", "-q", "--allow-empty", "-m", "sprint");
     run("tag", "release_iteration/Sprint_0705");
     const version = deriveVersion(dir);
     expect(version).toMatch(/^1\.4\.2-1-g[0-9a-f]+$/);
     expect(version).not.toMatch(/^0\.0\.0/);
-  });
-
-  it("falls back to 0.0.0-g<hash> when no semver tag is reachable", () => {
-    const { dir } = initRepo();
-    expect(deriveVersion(dir)).toMatch(/^0\.0\.0-g[0-9a-f]+$/);
   });
 });
 

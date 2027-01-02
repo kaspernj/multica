@@ -23,32 +23,44 @@ import (
 
 type slowBatchClaimDB struct {
 	db.DBTX
-	failingAgent  pgtype.UUID
-	expired       bool
-	recoveryDelay time.Duration
+	failingAgent         pgtype.UUID
+	expired              bool
+	injectBuildDeadline bool
+	rejectFirstRecovery  bool
+	recoveryDelay        time.Duration
 }
 
 func (d *slowBatchClaimDB) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
 	if !d.expired && strings.Contains(query, "-- name: GetAgent :one") && args[0] == d.failingAgent {
 		d.expired = true
+		if d.injectBuildDeadline {
+			return errRow{err: context.DeadlineExceeded}
+		}
 		<-ctx.Done()
 		return errRow{err: ctx.Err()}
 	}
 	if strings.Contains(query, "-- name: RequeueAgentTaskAfterClaimFailure :one") && ctx.Err() == nil {
-		timer := time.NewTimer(d.recoveryDelay)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			return errRow{err: ctx.Err()}
+		if d.rejectFirstRecovery {
+			d.rejectFirstRecovery = false
+			return errRow{err: context.DeadlineExceeded}
+		}
+		if d.recoveryDelay > 0 {
+			timer := time.NewTimer(d.recoveryDelay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return errRow{err: ctx.Err()}
+			}
 		}
 	}
 	return d.DBTX.QueryRow(ctx, query, args...)
 }
 
-// A builds successfully, B exhausts the build deadline, and recovery remains
-// slow. A must still reach installed WS (7s) and HTTP (5s) clients. This failed
-// at about 8s with the previous independent five-second recovery budget.
+// A builds successfully and B fails with a deadline error. Fast recovery
+// exercises the requeue without consuming the request budget in the fixture.
+// Slow recovery also waits for the real build deadline: A must still reach
+// installed WS (7s) and HTTP (5s) clients when B exhausts both budgets.
 func TestClaimTasksByRuntime_PartialSuccessFitsClientDeadlines(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
@@ -65,9 +77,15 @@ func TestClaimTasksByRuntime_PartialSuccessFitsClientDeadlines(t *testing.T) {
 				dbfx.Exec(t, `UPDATE agent_task_queue SET priority = 100 WHERE id = $1`, taskA)
 
 				h := *testHandler
-				h.Queries = db.New(&slowBatchClaimDB{DBTX: testPool, failingAgent: parseUUID(agentB)})
+				h.Queries = db.New(&slowBatchClaimDB{
+					DBTX: testPool, failingAgent: parseUUID(agentB), injectBuildDeadline: recoveryDelay == 0,
+				})
 				hub := daemonws.NewHub()
-				recoveryDB := &slowBatchClaimDB{DBTX: testPool, expired: true, recoveryDelay: recoveryDelay}
+				// Fast recovery simulates an expired inline requeue so only
+				// the post-response recovery can return B to the queue.
+				recoveryDB := &slowBatchClaimDB{
+					DBTX: testPool, expired: true, recoveryDelay: recoveryDelay, rejectFirstRecovery: recoveryDelay == 0,
+				}
 				h.TaskService = service.NewTaskService(db.New(recoveryDB), testPool, testHandler.TaskService.Hub, testHandler.TaskService.Bus, hub)
 				completed := make(chan struct{})
 				hub.SetRPCHandler(func(ctx context.Context, identity daemonws.ClientIdentity, method string, body json.RawMessage) (int, json.RawMessage, error) {

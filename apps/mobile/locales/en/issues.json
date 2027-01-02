@@ -275,6 +275,10 @@
       "completed": "Run succeeded",
       "failed": "Run failed",
       "cancelled": "Cancelled"
+    },
+    "failure_reason": {
+      "issue_closed": "Issue closed",
+      "superseded_by_newer_run": "Superseded"
     }
   },
   "header_filter": "Filter",

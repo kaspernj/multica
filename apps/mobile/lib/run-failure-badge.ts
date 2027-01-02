@@ -21,6 +21,9 @@ import { RUNTIME_ACCESS_DENIED_BADGE } from "./runtime-access-copy";
  */
 const FAILURE_REASON_BADGE: Record<string, string> = {
   queued_expired: "Queue expired",
+  // STOE-3000: both are cancellations of a run that never started.
+  issue_closed: "Issue closed",
+  superseded_by_newer_run: "Superseded",
   runtime_offline: "Runtime offline",
   runtime_access_revoked: "Access revoked",
   runtime_recovery: "Runtime recovery",
@@ -58,4 +61,46 @@ export function runFailureBadgeLabel(
 ): string | undefined {
   if (!reason) return undefined;
   return FAILURE_REASON_BADGE[reason];
+}
+
+/**
+ * Reasons that arrive on a row whose status is already `cancelled` and still
+ * say something the status word does not — the platform retired work that never
+ * started, and this row is the only place that says which of the two — mapped
+ * to their `issues`-namespace translation keys.
+ *
+ * Deliberately an allowlist rather than "anything in the map above": every
+ * other cancelled row keeps the bare status word it showed before these reasons
+ * existed, including the coarse `manual` / `user_cancelled` history where a
+ * badge would only restate "Cancelled" in other words. Widening this map is a
+ * copy decision about the whole cancelled population, not a follow-on from
+ * STOE-3004. A reason absent here returns undefined, which is the fallback.
+ *
+ * The cancellation copy is bundle-owned while the failed-row map above is not:
+ * the status word this renders next to is translated (`runs.status.cancelled`
+ * is "已取消" / "已取消"), so English reason text produced a half-translated
+ * badge. `run-failure-badge.test.ts` asserts every key here resolves to real
+ * copy in all three shipped locales and that English still matches the badge
+ * map, and `lib/i18n/resources.test.ts` fails on a key present in one locale
+ * only.
+ */
+export type CancellationBadgeKey =
+  | "runs.failure_reason.issue_closed"
+  | "runs.failure_reason.superseded_by_newer_run";
+
+const CANCELLATION_BADGE_KEYS: Record<string, CancellationBadgeKey> = {
+  issue_closed: "runs.failure_reason.issue_closed",
+  superseded_by_newer_run: "runs.failure_reason.superseded_by_newer_run",
+};
+
+/**
+ * The return type is a key union rather than `string` on purpose: i18next's
+ * `t()` types a literal/template key as `string` but a plain `string` as
+ * `unknown`, which no `<Text>` child accepts.
+ */
+export function runCancellationBadgeKey(
+  reason: string | null | undefined,
+): CancellationBadgeKey | undefined {
+  if (!reason) return undefined;
+  return CANCELLATION_BADGE_KEYS[reason];
 }

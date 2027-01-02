@@ -142,13 +142,19 @@ func waitForPids(t *testing.T, pidFile string) []int {
 	return nil
 }
 
-// waitProcessGone polls until signal 0 to pid reports the process no longer
-// exists (ESRCH), failing if it is still alive after the deadline.
+// waitProcessGone polls until the process is no longer around — either gone
+// from the kernel's process table (signal 0 answers ESRCH) or killed but
+// unreaped, a zombie (signal 0 still succeeds, but /proc proves it exited;
+// an init-less container reaps nothing) — failing if it is still alive after
+// the deadline.
 func waitProcessGone(t *testing.T, pid int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if err := syscall.Kill(pid, 0); err == syscall.ESRCH {
+			return
+		}
+		if exitedUnreaped(pid) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)

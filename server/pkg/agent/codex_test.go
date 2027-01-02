@@ -547,6 +547,21 @@ func TestCodexRawTurnCompleted(t *testing.T) {
 	}
 }
 
+func TestCodexCompletedTurnEmitsBudgetEvent(t *testing.T) {
+	c, _, _ := newTestCodexClient(t)
+	c.notificationProtocol = "raw"
+	c.threadID = "thread-budget"
+	var got []MessageType
+	c.onMessage = func(message Message) { got = append(got, message.Type) }
+	c.handleRawNotification("turn/completed", map[string]any{
+		"threadId": "thread-budget",
+		"turn":     map[string]any{"id": "turn-budget", "status": "completed"},
+	})
+	if len(got) != 1 || got[0] != MessageTurnComplete {
+		t.Fatalf("turn completion events = %v, want one %q", got, MessageTurnComplete)
+	}
+}
+
 func TestCodexTurnNotificationGateDropsResumeReplayAndOtherTurns(t *testing.T) {
 	t.Parallel()
 

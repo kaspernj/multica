@@ -3,11 +3,14 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -80,10 +83,10 @@ func TestPiCleanupWatchdogAndManualCancel(t *testing.T) {
 				}
 				for _, pid := range pids {
 					until := time.Now().Add(2 * time.Second)
-					for syscall.Kill(pid, 0) == nil && time.Now().Before(until) {
+					for processRunning(pid) && time.Now().Before(until) {
 						time.Sleep(20 * time.Millisecond)
 					}
-					if syscall.Kill(pid, 0) == nil {
+					if processRunning(pid) {
 						t.Fatalf("process %d still alive after daemon result", pid)
 					}
 				}
@@ -96,4 +99,38 @@ func TestPiCleanupWatchdogAndManualCancel(t *testing.T) {
 			})
 		}
 	}
+}
+
+// processRunning reports whether pid still has a live process. kill(pid, 0)
+// also succeeds for an unreaped zombie: inside an init-less container a killed
+// process whose parent has exited is reparented to an init that never reaps
+// it. A zombie holds no pipes, locks or memory, so it is gone for this test's
+// purposes.
+func processRunning(pid int) bool {
+	if err := syscall.Kill(pid, 0); err != nil {
+		return false
+	}
+	state, ok := procState(pid)
+	if !ok {
+		return true // no /proc to consult (darwin): keep the strict check
+	}
+	return state != 'Z'
+}
+
+// procState reads a process's state character from /proc/<pid>/stat. Parsing
+// starts after the last closing parenthesis because comm may contain spaces.
+func procState(pid int) (byte, bool) {
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0, false
+	}
+	end := bytes.LastIndexByte(stat, ')')
+	if end < 0 || end+2 >= len(stat) {
+		return 0, false
+	}
+	fields := strings.Fields(string(stat[end+2:]))
+	if len(fields) == 0 || len(fields[0]) == 0 {
+		return 0, false
+	}
+	return fields[0][0], true
 }

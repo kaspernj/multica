@@ -288,7 +288,15 @@ func TestClaimTasksForRuntimes_EmptyReclaimDefersHintForRetry(t *testing.T) {
 		t.Fatalf("read deferred hint: %v", err)
 	}
 	retryAt := time.UnixMilli(int64(score))
-	if retryAt.Before(now.Add(ReclaimCheckRetryInterval)) || retryAt.After(time.Now().Add(ReclaimCheckRetryInterval+time.Second)) {
+	// The hint score is stored with millisecond granularity (MarkChecked
+	// writes retryAfter.UnixMilli()), so the lower bound must compare against
+	// the check time truncated to the same granularity. When the claim path
+	// writes the hint within the same millisecond as `now`, the truncated
+	// score lands up to one millisecond before `now`, and a strict
+	// nanosecond comparison rejects it as "too early" even though the hint
+	// is exactly one retry interval after the floored check time.
+	// Truncating keeps the bound as tight as the storage granularity allows.
+	if retryAt.Before(now.Truncate(time.Millisecond).Add(ReclaimCheckRetryInterval)) || retryAt.After(time.Now().Add(ReclaimCheckRetryInterval+time.Second)) {
 		t.Fatalf("retry hint = %v, want approximately one retry interval after the check", retryAt)
 	}
 	if due := svc.ReclaimCheck.DueRuntimeIDs(ctx, []string{rt1}, retryAt.Add(-time.Millisecond)); len(due) != 0 {

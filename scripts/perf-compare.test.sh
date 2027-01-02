@@ -113,12 +113,20 @@ run_case() {
   set -e
   comparison="$out/comparison.json"
   [ -f "$comparison" ] || fail "no comparison.json written"
+  # A killed server whose parent never reaps it stays a zombie inside an
+  # init-less container. A zombie holds no port or lock, so it is not running.
   live="$(node -e '
     const fs = require("fs");
     let n = 0;
     for (const line of fs.readFileSync(process.argv[1], "utf8").split("\n")) {
       if (!line) continue;
-      try { process.kill(JSON.parse(line).pid, 0); n++; } catch {}
+      const pid = JSON.parse(line).pid;
+      try { process.kill(pid, 0); } catch { continue; }
+      if (process.platform !== "linux") { n++; continue; }
+      let stat;
+      try { stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); } catch { continue; }
+      const state = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/)[0];
+      if (state !== "Z") n++;
     }
     console.log(n);' "$server_log")"
   [ "$live" = 0 ] || fail "$live server process(es) still running"

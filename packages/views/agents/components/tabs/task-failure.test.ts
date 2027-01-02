@@ -214,6 +214,40 @@ describe("failureReasonLabel", () => {
     ).toBe("API 키 또는 설정 누락");
   });
 
+  it("labels the STOE-3000 cancellations of unstarted work in every locale", () => {
+    // Before these two keys landed, a stale-queued cancellation rendered the
+    // raw wire string in the run row — the documented fallback, but unreadable
+    // copy for an operator and untranslated in every other locale.
+    expect(failureReasonLabel("issue_closed", enT)).toBe(
+      "Cancelled when the issue closed",
+    );
+    expect(failureReasonLabel("superseded_by_newer_run", enT)).toBe(
+      "Superseded by a newer run",
+    );
+    for (const locale of Object.keys(AGENT_RESOURCES) as SupportedLocale[]) {
+      const t = fixedT(locale);
+      for (const reason of ["issue_closed", "superseded_by_newer_run"] as const) {
+        const bundle = AGENT_RESOURCES[locale].task_failure.reasons[reason];
+        expect(bundle.length, `${locale}: ${reason} has no copy`).toBeGreaterThan(0);
+        expect(failureReasonLabel(reason, t), `${locale}: ${reason}`).toBe(bundle);
+      }
+    }
+  });
+
+  it("reads both cancellations as cancelled rows, not as failures", () => {
+    for (const reason of ["issue_closed", "superseded_by_newer_run"]) {
+      const task = {
+        status: "cancelled",
+        failure_reason: reason,
+        cancelled_by: { type: "system" },
+      };
+      expect(isCancelledOutcome(task)).toBe(true);
+      expect(failureNeedsAction(task)).toBe(false);
+      expect(cancelReasonLabel(task, enT)).toBe(failureReasonLabel(reason, enT));
+      expect(runOutcomeLabel(task, enT)).toBe(failureReasonLabel(reason, enT));
+    }
+  });
+
   it("still falls back to the raw wire value for unknown reasons", () => {
     for (const locale of Object.keys(AGENT_RESOURCES) as SupportedLocale[]) {
       expect(failureReasonLabel("brand_new_reason", fixedT(locale))).toBe(
